@@ -38,6 +38,7 @@ enum {
 	LAVD_SOFT_GROUP_MAX_NR		= 16384,
 	LAVD_SOFT_LLC_WORDS		= (LAVD_CPDOM_MAX_NR + 63) / 64,
 	LAVD_SOFT_CPU_SCALE		= 1024,
+	LAVD_SOFT_DISPATCH_SCAN		= 8,
 
 	LAVD_PCO_STATE_MAX		= 11, /* maximum number of performance vs. CPU order states */
 
@@ -45,6 +46,27 @@ enum {
 						 {HI: performance-Hungry, performance-Insensitive}
 						 {BT: Big, liTtle}
 						 {EG: Eligible, Greedy} */
+};
+
+/* Last placement decision, reported by scheduling samples. */
+enum {
+	LAVD_SOFT_NONE,
+	LAVD_SOFT_HOME,
+	LAVD_SOFT_NODE,
+	LAVD_SOFT_OVERFLOW,
+	LAVD_SOFT_WARM,
+	LAVD_SOFT_NORMAL,
+	LAVD_SOFT_PINNED,
+	LAVD_SOFT_KERNEL,
+	LAVD_SOFT_LOCK,
+	LAVD_SOFT_SATURATED,
+	LAVD_SOFT_NO_CLEAN_ALLOWED,
+	LAVD_SOFT_NO_CLEAN_IDLE,
+	LAVD_SOFT_DSQ_LOCAL,
+	LAVD_SOFT_DSQ_REDIRECT,
+	LAVD_SOFT_REFILL,
+	LAVD_SOFT_REFILL_REQUEUE,
+	LAVD_SOFT_MOVE_FAILED,
 };
 
 /* Userspace never dereferences group pointers. These commands run in BPF. */
@@ -144,6 +166,19 @@ struct task_ctx_x {
 	u16	norm_lat_cri;	/* task's normalized latency criticality [0, 1024] */
 	u16	cpu_heat;	/* per-CPU warmth (cache/TLB) [0, 1024] */
 	u16	warm_cpu_id;	/* CPU the per-CPU warmth belongs to */
+	u32	irq_pressure;	/* IRQ/steal/RT/DL plus ksoftirqd, [0, 1024] */
+	u32	ksoftirqd_util;	/* smoothed ksoftirqd utilization, [0, 1024] */
+	u32	sibling_irq_pressure;
+	s16	home_numa_id;
+	u64	home_llcs[LAVD_SOFT_LLC_WORDS];
+	u64	preferred_llcs[LAVD_SOFT_LLC_WORDS];
+	u8	pick_reason;
+	u8	dispatch_reason;
+	u8	soft_steady;
+	u8	soft_ipc;
+	u8	soft_home_active;
+	u64	irq_dsq_redirects;
+	u64	irq_refill_requeues;
 };
 
 

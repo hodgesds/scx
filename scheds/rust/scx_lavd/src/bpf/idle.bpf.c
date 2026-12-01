@@ -960,6 +960,9 @@ s32 pick_idle_cpu(struct pick_ctx *ctx, bool extend_ovrflw, bool *is_idle)
 	bool sticky_has_idle, nbr_busy = false;
 	bool prefer_home = soft_affinity_active();
 
+	if (enable_soft_partitioning)
+		ctx->taskc->soft_pick_reason = LAVD_SOFT_NORMAL;
+
 	if (prefer_home)
 		prefer_home = soft_affinity_allow_pick(ctx);
 
@@ -1039,6 +1042,8 @@ s32 pick_idle_cpu(struct pick_ctx *ctx, bool extend_ovrflw, bool *is_idle)
 	 * (cpus_ptr weight == 1, cached via ops.set_cpumask).
 	 */
 	if (is_effectively_pinned(ctx->taskc) || is_migration_disabled(ctx->p)) {
+		if (enable_soft_partitioning)
+			ctx->taskc->soft_pick_reason = LAVD_SOFT_PINNED;
 		cpu = ctx->prev_cpu;
 		if (!bpf_cpumask_test_cpu(cpu, cast_mask(ctx->active))) {
 			/*
@@ -1070,12 +1075,16 @@ s32 pick_idle_cpu(struct pick_ctx *ctx, bool extend_ovrflw, bool *is_idle)
 	    (!enable_soft_partitioning || soft_affinity_cpu_steady(ctx->prev_cpu)) &&
 	    (!prefer_home || soft_affinity_cpu_home(ctx->taskc, ctx->prev_cpu))) {
 		if (claim_idle_cpu(ctx->prev_cpu)) {
+			if (enable_soft_partitioning)
+				ctx->taskc->soft_pick_reason = LAVD_SOFT_WARM;
 			cpu = ctx->prev_cpu;
 			goto idle_out;
 		}
 
 		if (ctx->taskc->lat_cri < sys_stat.thr_lat_cri &&
 		    warm_cpu_wait_ok(ctx->taskc, ctx->prev_cpu, scx_bpf_now())) {
+			if (enable_soft_partitioning)
+				ctx->taskc->soft_pick_reason = LAVD_SOFT_WARM;
 			cpu = ctx->prev_cpu;
 			/*
 			 * Previous CPU is busy, so wait on the previous CPU's
@@ -1090,6 +1099,7 @@ s32 pick_idle_cpu(struct pick_ctx *ctx, bool extend_ovrflw, bool *is_idle)
 	if (prefer_home) {
 		cpu = soft_affinity_pick(ctx, &home_cpu);
 		if (cpu >= 0) {
+			ctx->taskc->soft_pick_reason = LAVD_SOFT_HOME;
 			*is_idle = true;
 			goto unlock_out;
 		}
@@ -1111,9 +1121,13 @@ s32 pick_idle_cpu(struct pick_ctx *ctx, bool extend_ovrflw, bool *is_idle)
 			cpu = soft_affinity_pick_steady(ctx, node,
 						       extend_ovrflw || escape_irq);
 			if (cpu >= 0) {
+				ctx->taskc->soft_pick_reason = ctx->soft_node_overflow ?
+					LAVD_SOFT_OVERFLOW : LAVD_SOFT_NODE;
 				*is_idle = true;
 				goto unlock_out;
 			}
+			ctx->taskc->soft_pick_reason = cpu == -EACCES ?
+				LAVD_SOFT_NO_CLEAN_ALLOWED : LAVD_SOFT_NO_CLEAN_IDLE;
 		}
 	}
 
