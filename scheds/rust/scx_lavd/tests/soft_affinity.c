@@ -13,6 +13,29 @@ static struct soft_llc_state history(u8 slots)
 	};
 }
 
+static void test_irq_pressure_and_smt_hysteresis(void)
+{
+	bool steady = true;
+
+	assert(soft_irq_steady(1024, 1024, false));
+	/* A quiet thread is a poor choice when its SMT sibling handles IRQs. */
+	assert(!soft_irq_steady(1024, 512, true));
+	assert(!soft_irq_steady(512, 1024, true));
+	/* Small fluctuations do not change either established preference. */
+	for (u32 headroom = 880; headroom <= 912; headroom++) {
+		assert(soft_irq_steady(headroom, 1024, true));
+		assert(!soft_irq_steady(headroom, 1024, false));
+	}
+	steady = soft_irq_steady(832, 1024, steady);
+	assert(!steady);
+	steady = soft_irq_steady(900, 1024, steady);
+	assert(!steady);
+	steady = soft_irq_steady(960, 1024, steady);
+	assert(steady);
+	/* An absent or offline sibling supplies full headroom at the caller. */
+	assert(soft_irq_steady(960, 1024, false));
+}
+
 static void test_ipc_backoff(void)
 {
 	u32 until = soft_ipc_deadline(100);
@@ -137,6 +160,72 @@ static void test_fanin_and_fanout(void)
 	assert(!many.waker_changes && !many.wakee_changes && !many.scored);
 }
 
+static void wake_pair(struct soft_llc_state *from, struct soft_llc_state *to,
+		      u32 epoch)
+{
+	u32 anchor = soft_llc_pair_anchor(from->seed, to->seed,
+					 from->preferred, to->preferred);
+
+	soft_llc_wake(to, from->seed, anchor, true, epoch);
+	soft_llc_refresh(to, 3, 0);
+	soft_llc_wake(from, to->seed, anchor, false, epoch);
+	soft_llc_refresh(from, 3, 0);
+}
+
+static void test_wake_pairs_converge_without_swapping(void)
+{
+	for (u32 slots = 1; slots <= 4; slots++) {
+		for (u32 pattern = 0; pattern < 3; pattern++) {
+			struct soft_llc_state a = history(slots), b = history(slots);
+			u32 changes = 0;
+
+			b.seed = 1;
+			soft_llc_refresh(&a, 3, 0);
+			soft_llc_refresh(&b, 3, 0);
+			assert(a.preferred == 0 && b.preferred == 1);
+			for (u32 n = 0; n < 1000; n++) {
+				u32 previous_a = a.preferred, previous_b = b.preferred;
+
+				if (pattern == 1 || (pattern == 2 && (n & 1)))
+					wake_pair(&b, &a, n / 32);
+				else
+					wake_pair(&a, &b, n / 32);
+				changes += a.preferred != previous_a;
+				changes += b.preferred != previous_b;
+			}
+			assert(a.preferred == 0 && b.preferred == 0);
+			assert(changes == 1);
+		}
+	}
+	assert(soft_llc_pair_anchor(1, 2, 65, 1) == 65);
+	assert(soft_llc_pair_anchor(2, 1, 1, 65) == 65);
+	assert(soft_llc_pair_anchor(1, 1, 65, 1) == 1);
+	assert(soft_llc_pair_anchor(1, 1, 1, 65) == 1);
+}
+
+static void test_wake_pairs_keep_separate_numa_homes(void)
+{
+	for (u32 slots = 1; slots <= 4; slots++) {
+		struct soft_llc_state a = history(slots), b = history(slots);
+
+		b.seed = 1;
+		soft_llc_refresh(&a, 2, 0);
+		soft_llc_refresh(&b, 0, 2);
+		for (u32 n = 0; n < 128; n++) {
+			u32 anchor = soft_llc_pair_anchor(a.seed, b.seed,
+							 a.preferred, b.preferred);
+
+			soft_llc_wake(&b, a.seed, anchor, true, n / 32);
+			soft_llc_refresh(&b, 0, 2);
+			soft_llc_wake(&a, b.seed, anchor, false, n / 32);
+			soft_llc_refresh(&a, 2, 0);
+			assert(a.preferred == 1 && b.preferred == 65);
+			assert(a.preferred_llcs[0] == 2 && !a.preferred_llcs[1]);
+			assert(!b.preferred_llcs[0] && b.preferred_llcs[1] == 2);
+		}
+	}
+}
+
 static void test_sparse_homes_and_resize(void)
 {
 	struct soft_llc_state state = history(4);
@@ -217,12 +306,15 @@ static void test_evicted_incumbent_keeps_hysteresis(void)
 
 int main(void)
 {
+	test_irq_pressure_and_smt_hysteresis();
 	test_ipc_backoff();
 	test_packed_entries();
 	test_slot_limits_and_replacement();
 	test_runtime_and_decay();
 	test_dynamic_wake_preferences();
 	test_fanin_and_fanout();
+	test_wake_pairs_converge_without_swapping();
+	test_wake_pairs_keep_separate_numa_homes();
 	test_sparse_homes_and_resize();
 	test_aligned_address_seeds();
 	test_cached_preferences();

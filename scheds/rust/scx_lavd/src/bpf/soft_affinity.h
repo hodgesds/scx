@@ -22,6 +22,17 @@ enum {
 	LAVD_SOFT_IPC_BACKOFF_EPOCHS = 8,
 };
 
+/* A shared core stays preferred through small changes in IRQ pressure. */
+static __attribute__((always_inline)) inline bool
+soft_irq_steady(u32 headroom, u32 sibling_headroom, bool was_steady)
+{
+	u32 threshold = LAVD_SOFT_CPU_SCALE - LAVD_SOFT_CPU_SCALE / 8;
+	u32 margin = LAVD_SOFT_CPU_SCALE / 32;
+
+	threshold = was_steady ? threshold - margin : threshold + margin;
+	return headroom >= threshold && sibling_headroom >= threshold;
+}
+
 /* Process homes do not describe an IPC group spanning several TGIDs. */
 static __attribute__((always_inline)) inline bool
 soft_ipc_active(u32 until, u32 epoch)
@@ -73,6 +84,16 @@ static __attribute__((always_inline)) inline u32 soft_llc_hash(u64 value)
 	value *= 0x94d049bb133111ebULL;
 	value ^= value >> 31;
 	return value ^ (value >> 32);
+}
+
+/* Both peers must learn the same location instead of exchanging preferences. */
+static __attribute__((always_inline)) inline u32
+soft_llc_pair_anchor(u32 from_seed, u32 to_seed, u32 from_llc, u32 to_llc)
+{
+	if (from_seed != to_seed)
+		return from_seed < to_seed ? from_llc : to_llc;
+	/* Hash collisions need a tie-break independent of wake direction too. */
+	return from_llc < to_llc ? from_llc : to_llc;
 }
 
 static __attribute__((always_inline)) inline u32 soft_llc_count(u64 mask)

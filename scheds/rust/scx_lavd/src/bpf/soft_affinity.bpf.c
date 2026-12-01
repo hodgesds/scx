@@ -11,8 +11,10 @@
 
 const volatile bool enable_soft_partitioning;
 const volatile u8 soft_affinity_slots;
+private(LAVD_SOFT) struct bpf_cpumask __kptr *soft_affinity_cpumask;
 
 _Static_assert(LAVD_SOFT_LLC_WORDS == 2, "home snapshots require two LLC words");
+_Static_assert(LAVD_SOFT_CPU_SCALE == LAVD_SCALE, "CPU capacity units must match");
 
 struct soft_affinity_group {
 	u64 runtime;
@@ -68,9 +70,54 @@ __hidden __noinline bool soft_affinity_allow_pick(struct pick_ctx *ctx)
 
 __hidden int soft_affinity_init(void)
 {
+	struct bpf_cpumask *mask;
+
+	mask = bpf_cpumask_create();
+	if (!mask)
+		return -ENOMEM;
+	mask = bpf_kptr_xchg(&soft_affinity_cpumask, mask);
+	if (mask)
+		bpf_cpumask_release(mask);
 	return scx_alloc_init(&group_allocator,
 			      sizeof(struct soft_affinity_group),
 			      CACHELINE_SIZE);
+}
+
+/* Called under RCU after every CPU's smoothed IRQ pressure is refreshed. */
+__hidden void soft_affinity_update_cpu(struct cpu_ctx *cpuc)
+{
+	struct bpf_cpumask *mask = soft_affinity_cpumask;
+	struct cpu_ctx *sibling;
+	u32 sibling_headroom = LAVD_SCALE;
+	u32 sib;
+	bool steady;
+
+	if (!mask)
+		return;
+	if (is_smt_active && cpuc->cpu_id >= 0 &&
+	    cpuc->cpu_id < LAVD_CPU_ID_MAX) {
+		sib = cpu_sibling[cpuc->cpu_id];
+		sibling = get_cpu_ctx_id(sib);
+		if (sibling && READ_ONCE(sibling->is_online))
+			sibling_headroom = LAVD_SCALE - READ_ONCE(sibling->soft_irq_pressure);
+	}
+	steady = READ_ONCE(cpuc->is_online) &&
+		 soft_irq_steady(LAVD_SCALE - READ_ONCE(cpuc->soft_irq_pressure), sibling_headroom,
+				READ_ONCE(cpuc->soft_affinity_steady));
+	WRITE_ONCE(cpuc->soft_affinity_steady, steady);
+	if (steady)
+		bpf_cpumask_set_cpu(cpuc->cpu_id, mask);
+	else
+		bpf_cpumask_clear_cpu(cpuc->cpu_id, mask);
+}
+
+/* Readers already hold RCU, as they do for the active and overflow masks. */
+__hidden bool soft_affinity_cpu_steady(s32 cpu)
+{
+	struct bpf_cpumask *mask = soft_affinity_cpumask;
+
+	return mask && cpu >= 0 && cpu < nr_cpu_ids &&
+	       bpf_cpumask_test_cpu(cpu, cast_mask(mask));
 }
 
 static struct soft_affinity_group __arena *
@@ -97,6 +144,51 @@ static __attribute__((noinline)) void
 history_refresh(struct soft_llc_state __arena *history, u64 home_lo, u64 home_hi)
 {
 	soft_llc_refresh(history, home_lo, home_hi);
+}
+
+/* Two bounded passes avoid an LLC-sized array on the BPF stack. */
+static __noinline s32 initial_home_by_capacity(struct task_struct *p, s32 node,
+					      u64 lo, u64 hi)
+{
+	u32 capacity = 0, steady_capacity = 0, slot = 0;
+	int pass, cpu;
+
+	bpf_for(pass, 0, 2) {
+		bpf_for(cpu, 0, nr_cpu_ids) {
+			struct cpu_ctx *cpuc = get_cpu_ctx_id(cpu);
+			struct cpdom_ctx *cpdc;
+			u32 available;
+			bool steady;
+
+			if (!cpuc || !READ_ONCE(cpuc->is_online) ||
+			    !bpf_cpumask_test_cpu(cpu, p->cpus_ptr) ||
+			    !soft_llc_contains(lo, hi, cpuc->llc_id))
+				continue;
+			cpdc = MEMBER_VPTR(cpdom_ctxs, [cpuc->cpdom_id]);
+			if (!cpdc || !cpdc->is_valid || cpdc->numa_id != node)
+				continue;
+			available = LAVD_SCALE - min(READ_ONCE(cpuc->soft_irq_pressure),
+						    (u32)LAVD_SCALE);
+			available = max(available, 1U);
+			steady = READ_ONCE(cpuc->soft_affinity_steady);
+			if (!pass) {
+				capacity += available;
+				if (steady)
+					steady_capacity += available;
+				continue;
+			}
+			if (steady_capacity && !steady)
+				continue;
+			if (slot < available)
+				return cpuc->llc_id;
+			slot -= available;
+		}
+		if (!capacity)
+			return -ENOENT;
+		slot = soft_llc_hash((u32)p->tgid) % (steady_capacity ? : capacity);
+	}
+	/* A racing capacity or affinity change falls back to the topology hash. */
+	return -ENOENT;
 }
 
 static s32 initial_home_llc(struct task_struct *p, s32 node, u8 *slots)
@@ -142,6 +234,9 @@ static s32 initial_home_llc(struct task_struct *p, s32 node, u8 *slots)
 		return -ENOENT;
 	if (!soft_affinity_slots)
 		*slots = min(nr, LAVD_SOFT_TASK_SLOTS);
+	llc = initial_home_by_capacity(p, node, lo, hi);
+	if (llc >= 0)
+		return llc;
 	/* Index the eligible LLCs, whose IDs can be sparse and span NUMA nodes. */
 	slot = (u32)p->tgid % nr;
 	if (slot < nr_lo) {
@@ -318,7 +413,7 @@ __hidden void soft_affinity_wake(struct task_struct *p,
 	struct soft_llc_state __arena *from, *to;
 	struct cpu_ctx *cpuc;
 	task_ctx *waker_taskc;
-	u32 from_llc, to_llc, from_seed, to_seed;
+	u32 from_llc, to_llc, from_seed, to_seed, anchor;
 	u64 from_lo, from_hi, to_lo, to_hi;
 	u32 epoch = bpf_ktime_get_ns() / LAVD_SOFT_EPOCH_NS;
 
@@ -358,14 +453,15 @@ __hidden void soft_affinity_wake(struct task_struct *p,
 			goto out;
 		to_llc = cpuc->llc_id;
 	}
+	anchor = soft_llc_pair_anchor(from_seed, to_seed, from_llc, to_llc);
 	/* Never nest task locks: reciprocal wakeups can arrive on different CPUs. */
 	if (history_try_lock(to)) {
-		soft_llc_wake(to, from_seed, from_llc, true, epoch);
+		soft_llc_wake(to, from_seed, anchor, true, epoch);
 		history_refresh(to, to_lo, to_hi);
 		history_unlock(to);
 	}
 	if (history_try_lock(from)) {
-		soft_llc_wake(from, to_seed, to_llc, false, epoch);
+		soft_llc_wake(from, to_seed, anchor, false, epoch);
 		history_refresh(from, from_lo, from_hi);
 		history_unlock(from);
 	}
@@ -498,13 +594,66 @@ static s32 pick_home_idle_cpu(struct pick_ctx *ctx, struct bpf_cpumask *mask,
 	return -ENOENT;
 }
 
+/* IRQ avoidance survives IPC backoff without changing the task's NUMA home. */
+__hidden s32 soft_affinity_pick_steady(struct pick_ctx *ctx, s32 node,
+				      bool extend_ovrflw)
+{
+	struct bpf_cpumask *mask = ctx->cpuc_cur->temp_mask;
+	struct bpf_cpumask *eligible = ctx->cpuc_cur->o_mask;
+	struct bpf_cpumask *steady = soft_affinity_cpumask;
+	struct cpu_ctx *prevc = get_cpu_ctx_id(ctx->prev_cpu);
+	bool big = is_perf_cri(ctx->taskc);
+	s32 cpu;
+	int tier, dom;
+
+	if (node < 0 || !mask || !eligible || !steady ||
+	    bpf_cpumask_empty(cast_mask(steady)))
+		return -ENOENT;
+	bpf_for(tier, 0, 4) {
+		bool outside = tier >= 2;
+		bool other_type = tier % 2;
+
+		if (outside && (!extend_ovrflw || no_ovrflw_extend))
+			break;
+		bpf_cpumask_or(eligible, cast_mask(ctx->active), cast_mask(ctx->ovrflw));
+		bpf_cpumask_and(eligible, cast_mask(eligible), cast_mask(steady));
+		if (outside)
+			bpf_cpumask_xor(mask, cast_mask(steady), cast_mask(eligible));
+		else
+			bpf_cpumask_copy(mask, cast_mask(eligible));
+		bpf_cpumask_and(mask, cast_mask(mask), ctx->p->cpus_ptr);
+		bpf_for(dom, 0, nr_cpdoms) {
+			struct cpdom_ctx *cpdc;
+
+			if (dom >= LAVD_CPDOM_MAX_NR)
+				break;
+			cpdc = MEMBER_VPTR(cpdom_ctxs, [dom]);
+			if (!cpdc || !cpdc->is_valid || cpdc->numa_id != node ||
+			    (!other_type && cpdc->is_big != big))
+				continue;
+			if (prevc && prevc->cpdom_id == dom &&
+			    bpf_cpumask_test_cpu(ctx->prev_cpu, cast_mask(mask)) &&
+			    claim_idle_cpu(ctx->prev_cpu))
+				cpu = ctx->prev_cpu;
+			else
+				cpu = pick_idle_cpu_in(dom, cast_mask(mask), 0);
+			if (cpu >= 0) {
+				if (outside)
+					ovrflw_test_and_set(ctx->ovrflw, cpu);
+				return cpu;
+			}
+		}
+	}
+	return -ENOENT;
+}
+
 __hidden s32 soft_affinity_pick(struct pick_ctx *ctx, s64 *home_cpu)
 {
 	struct bpf_cpumask *home, *eligible, *scratch, *steady;
 	struct cpdom_ctx *cpdc;
 	u64 lo, hi, preferred_lo, preferred_hi, primary_lo, primary_hi;
 	u32 primary;
-	bool big, vulnerable;
+	bool big;
 	s32 cpu;
 	int attempt, dom;
 
@@ -514,21 +663,15 @@ __hidden s32 soft_affinity_pick(struct pick_ctx *ctx, s64 *home_cpu)
 	home = ctx->cpuc_cur->a_mask;
 	eligible = ctx->cpuc_cur->o_mask;
 	scratch = ctx->cpuc_cur->temp_mask;
-	steady = steady_cpumask;
-	if (!home || !eligible || !scratch)
+	steady = soft_affinity_cpumask;
+	if (!home || !eligible || !scratch || !steady)
 		return -ENOENT;
 	home_llcs(ctx->taskc, &lo, &hi);
 	primary = task_llcs(ctx->taskc, lo, hi, &preferred_lo, &preferred_hi);
 	primary_lo = primary < 64 ? 1ULL << primary : 0;
 	primary_hi = primary >= 64 && primary < 128 ? 1ULL << (primary - 64) : 0;
 	big = is_perf_cri(ctx->taskc);
-	cpdc = MEMBER_VPTR(cpdom_ctxs, [ctx->cpuc_cur->cpdom_id]);
-	vulnerable = cpdc &&
-		     preemption_vulnerability(ctx->taskc->normalized_lat_cri,
-					      ctx->taskc->util_est) >=
-			     cpdc->vuln_thresh;
-
-	/* Search the primary LLC, other preferences, then the group home per core type. */
+	/* IRQ-heavy cores are left to the ordinary fallback after the node search. */
 	bpf_for(attempt, 0, 6)
 	{
 		bool other_type = attempt >= 3;
@@ -572,11 +715,7 @@ __hidden s32 soft_affinity_pick(struct pick_ctx *ctx, s64 *home_cpu)
 			       cast_mask(ctx->ovrflw));
 		bpf_cpumask_and(eligible, cast_mask(eligible), cast_mask(home));
 
-		/* Fully idle cores precede SMT threads; steady CPUs precede turbulent ones. */
-		if (vulnerable && steady)
-			bpf_cpumask_and(scratch, cast_mask(eligible), cast_mask(steady));
-		else
-			bpf_cpumask_and(scratch, cast_mask(home), cast_mask(ctx->active));
+		bpf_cpumask_and(scratch, cast_mask(eligible), cast_mask(steady));
 
 		/* Keep the first nonempty tier as the anchor if every idle search fails. */
 		if (*home_cpu < 0) {
@@ -595,13 +734,7 @@ __hidden s32 soft_affinity_pick(struct pick_ctx *ctx, s64 *home_cpu)
 		cpu = pick_home_idle_cpu(ctx, scratch, SCX_PICK_IDLE_CORE);
 		if (cpu >= 0)
 			return cpu;
-		cpu = pick_home_idle_cpu(ctx, eligible, SCX_PICK_IDLE_CORE);
-		if (cpu >= 0)
-			return cpu;
 		cpu = pick_home_idle_cpu(ctx, scratch, 0);
-		if (cpu >= 0)
-			return cpu;
-		cpu = pick_home_idle_cpu(ctx, eligible, 0);
 		if (cpu >= 0)
 			return cpu;
 	}

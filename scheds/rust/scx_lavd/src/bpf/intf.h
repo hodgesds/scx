@@ -37,6 +37,7 @@ enum {
 	LAVD_CPDOM_MAX_DIST		= 3,  /* maximum distance from one compute domain to another */
 	LAVD_SOFT_GROUP_MAX_NR		= 16384,
 	LAVD_SOFT_LLC_WORDS		= (LAVD_CPDOM_MAX_NR + 63) / 64,
+	LAVD_SOFT_CPU_SCALE		= 1024,
 
 	LAVD_PCO_STATE_MAX		= 11, /* maximum number of performance vs. CPU order states */
 

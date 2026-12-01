@@ -492,6 +492,10 @@ struct cpu_ctx {
 	volatile u32	avg_util_invr;	/* average of the scaled CPU utilization, which is capacity and frequency invariant. */
 	volatile u32	cur_util_invr;	/* the scaled CPU utilization of the current interval, which is capacity and frequency invariant. */
 	volatile u32	lat_headroom;	/* latency headroom available to this CPU (inversely related to irq/steal time) */
+	bool		soft_affinity_steady; /* this CPU and its online SMT sibling have low IRQ pressure */
+	u64		soft_irq_time_wall; /* ksoftirqd runtime pending the next statistics update */
+	u32		avg_ksoftirqd_util_wall;
+	u32		soft_irq_pressure; /* IRQ/steal/RT/DL plus ksoftirqd, in LAVD_SHIFT units */
 	volatile u32	cpuperf_target;	/* performance target computed at the last sys_stat
 					   interval */
 	volatile u32	cpuperf_floor;	/* demand of the task running here, or 0 */
@@ -1046,6 +1050,9 @@ static __always_inline bool soft_affinity_ipc_active(task_ctx *taskc)
 }
 
 int soft_affinity_init(void);
+extern struct bpf_cpumask __kptr *soft_affinity_cpumask;
+void soft_affinity_update_cpu(struct cpu_ctx *cpuc);
+bool soft_affinity_cpu_steady(s32 cpu);
 bool soft_affinity_allow_pick(struct pick_ctx *ctx);
 void soft_affinity_init_task(struct task_struct *p, task_ctx __arg_arena *taskc);
 void soft_affinity_running(struct task_struct *p, task_ctx __arg_arena *taskc,
@@ -1056,6 +1063,7 @@ void soft_affinity_wake(struct task_struct *p, task_ctx __arg_arena *wakee,
 		       struct task_struct *waker);
 void soft_affinity_exit(task_ctx __arg_arena *taskc);
 s32 soft_affinity_pick(struct pick_ctx *ctx, s64 *home_cpu);
+s32 soft_affinity_pick_steady(struct pick_ctx *ctx, s32 node, bool extend_ovrflw);
 bool soft_affinity_cpu_home(task_ctx __arg_arena *taskc, s32 cpu);
 void soft_affinity_dump(task_ctx __arg_arena *taskc);
 

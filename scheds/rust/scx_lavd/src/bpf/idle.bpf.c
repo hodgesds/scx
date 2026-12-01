@@ -1067,6 +1067,7 @@ s32 pick_idle_cpu(struct pick_ctx *ctx, bool extend_ovrflw, bool *is_idle)
 	    bpf_cpumask_test_cpu(ctx->prev_cpu, cast_mask(ctx->active)) &&
 	    bpf_cpumask_test_cpu(ctx->prev_cpu, ctx->p->cpus_ptr) &&
 	    !warm_cpu_turbulent_for(ctx) &&
+	    (!enable_soft_partitioning || soft_affinity_cpu_steady(ctx->prev_cpu)) &&
 	    (!prefer_home || soft_affinity_cpu_home(ctx->taskc, ctx->prev_cpu))) {
 		if (claim_idle_cpu(ctx->prev_cpu)) {
 			cpu = ctx->prev_cpu;
@@ -1091,6 +1092,28 @@ s32 pick_idle_cpu(struct pick_ctx *ctx, bool extend_ovrflw, bool *is_idle)
 		if (cpu >= 0) {
 			*is_idle = true;
 			goto unlock_out;
+		}
+	}
+	if (enable_soft_partitioning) {
+		struct cpu_ctx *prevc = get_cpu_ctx_id(ctx->prev_cpu);
+		struct cpdom_ctx *prevdom = prevc ?
+			MEMBER_VPTR(cpdom_ctxs, [prevc->cpdom_id]) : NULL;
+		s32 node = prefer_home && ctx->taskc->home_numa_id >= 0 ?
+			   ctx->taskc->home_numa_id : prevdom ? prevdom->numa_id : -1;
+
+		if (node >= 0) {
+			/*
+			 * A non-wakeup enqueue also needs to escape an interrupted
+			 * core when compaction hides the node's clean idle CPUs.
+			 */
+			bool escape_irq = prevc && !READ_ONCE(prevc->soft_affinity_steady);
+
+			cpu = soft_affinity_pick_steady(ctx, node,
+						       extend_ovrflw || escape_irq);
+			if (cpu >= 0) {
+				*is_idle = true;
+				goto unlock_out;
+			}
 		}
 	}
 
