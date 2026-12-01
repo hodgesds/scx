@@ -367,6 +367,17 @@ static void collect_sys_stat(void)
 					c->duration_wall;
 		cpuc->avg_steal_util_wall = calc_asym_avg(cpuc->avg_steal_util_wall,
 							   cpuc->cur_steal_util_wall);
+		if (enable_soft_partitioning) {
+			u64 runtime = __sync_lock_test_and_set(&cpuc->soft_irq_time_wall, 0);
+			u32 util = (min(runtime, c->duration_wall) << LAVD_SHIFT) /
+				   c->duration_wall;
+
+			/* ksoftirqd is SCX runtime, so it is absent from steal time. */
+			cpuc->avg_ksoftirqd_util_wall =
+				calc_asym_avg(cpuc->avg_ksoftirqd_util_wall, util);
+			cpuc->soft_irq_pressure = min((u64)LAVD_SCALE,
+				(u64)cpuc->avg_steal_util_wall + cpuc->avg_ksoftirqd_util_wall);
+		}
 		cpuc->cur_steal_util_invr = (cpuc->steal_time_invr << LAVD_SHIFT) /
 					c->duration_wall;
 		cpuc->avg_steal_util_invr = calc_asym_avg(cpuc->avg_steal_util_invr,
@@ -574,6 +585,8 @@ static void collect_sys_stat(void)
 			else
 				bpf_cpumask_clear_cpu(cpu, steady);
 		}
+		if (enable_soft_partitioning)
+			soft_affinity_update_cpu(cpuc);
 
 		/*
 		 * Repair idle hints: a busy CPU loses its bit (bypass mode

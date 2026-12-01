@@ -606,10 +606,15 @@ static void account_task_runtime(struct task_struct *p,
 
 	taskc->acc_runtime_wall += task_time_wall;
 	if (enable_soft_partitioning) {
-		soft_affinity_account(taskc, task_time_wall);
-		/* Dispatch refills only accumulate; subject callbacks learn locality. */
-		if (may_resolve)
-			soft_affinity_learn(taskc, cpuc);
+		if (test_task_flag(taskc, LAVD_FLAG_KSOFTIRQD)) {
+			/* This consumes fixed CPU capacity, not movable home demand. */
+			__sync_fetch_and_add(&cpuc->soft_irq_time_wall, task_time_wall);
+		} else {
+			soft_affinity_account(taskc, task_time_wall);
+			/* Dispatch refills accumulate; subject callbacks learn locality. */
+			if (may_resolve)
+				soft_affinity_learn(taskc, cpuc);
+		}
 	}
 	taskc->acc_runtime_invr += task_time_invr;
 	taskc->svc_time_iwgt += task_time_iwgt;

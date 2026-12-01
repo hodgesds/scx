@@ -42,21 +42,27 @@ residency. If the fields or samples are unavailable, or the selected node has
 no online CPUs, LAVD records the NUMA node of the first CPU on which it
 observes the task running.
 
-The initial LLC home is selected by `TGID % number of eligible LLCs` on the
-selected node, using the eligible LLCs in ID order. Separate core types in an
-LLC count as one choice. LLCs allowed by task affinity are preferred. Threads
-with the same TGID and home node share an LLC home. Each task selects its node
-during initialization or first execution. Exec and later migrations retain
-the node.
+The initial LLC home uses a stable TGID hash weighted by available CPU
+capacity on the selected node, preferring steady cores allowed by task
+affinity. IRQ and ksoftirqd pressure reduce the weight, and SMT siblings of
+IRQ-heavy CPUs do not contribute steady capacity. Before the first statistics
+update, CPUs have full-capacity weights. An empty or inconsistent eligibility
+sample uses `TGID % number of eligible LLCs` in LLC ID order. Separate core
+types in an LLC count as one choice. Threads with the same TGID and home node
+share an LLC home. Each task selects its node during initialization or first
+execution. Exec and later migrations retain the node.
 
 The mode requires the kernel's BPF local IRQ save/restore kfuncs to synchronize
 group membership between scheduler callbacks and userspace commands.
 
 Once a second, measured CPU runtime sizes each home to a set of whole LLCs on
-its home node. Keep an existing LLC while its planned load can serve the
-group's demand. Otherwise place homes by relative load, accounting for each
-LLC's CPU count. Homes can overlap under saturation. `--virt-llc` can give
-finer homes on machines with large LLCs.
+its home node, using the capacity left after smoothed IRQ, steal, RT/DL, and
+ksoftirqd time on online CPUs. ksoftirqd runtime counts as fixed CPU pressure,
+not process-home demand. Prefer LLCs with steady cores. Size them by their
+steady capacity, retaining interrupted cores as fallback. Keep an existing
+LLC while its planned load can serve the group's demand. Otherwise place
+homes by relative load. Homes can overlap under saturation. `--virt-llc` can
+give finer homes on machines with large LLCs.
 
 Within a process home, each task selects an initial LLC using a hash of its
 kernel task address. The seed is assigned once and does not depend on TID.
@@ -66,7 +72,9 @@ runtime and successful wake interactions and decay lazily in 32 ms epochs.
 Partial runtime units carry forward, so short accounting intervals are not
 counted as full runs.
 
-Wake interactions within a process update both tasks. Changes in wake
+Wake interactions within a process update both tasks toward a common LLC
+anchor, selected from the peer with the lower stable task seed. This avoids
+reciprocal wakeups exchanging the tasks' LLC preferences. Changes in wake
 partners approximate fanin and fanout and weaken each individual pull, while
 partners in the same LLC accumulate a common preference. History remains
 confined to the process's home when choosing CPUs. An alternative must exceed
@@ -90,21 +98,36 @@ cached set without scanning scores or hashing.
 
 Idle selection tries the task's primary LLC, other strongly scored LLCs,
 and then the process home, respecting task affinity, active and overflow
-CPUs, core type, and latency headroom. A busy home or an affinity mask that
-excludes it falls through to LAVD's normal CPU selection and balancing,
-anchored to a home CPU when one is eligible. A busy
-home can therefore stay on its LLC until LAVD's overload balancing justifies
-spilling. CPU affinity is never changed, and migration never changes the home
-node. Pinned and migration-disabled tasks keep their normal
-placement. Scheduler task dumps report the home node, home and preferred
-LLC masks, packed scores, and changes in wake partners.
+CPUs and core type. Search all steady home tiers before IRQ-heavy cores,
+including SMT siblings of IRQ-heavy CPUs. The preference uses LAVD's
+smoothed IRQ/steal and ksoftirqd pressure, with hysteresis around 12.5%:
+leave the steady tier above 15.625%, and return below 9.375%. Warm-CPU
+placement cannot bypass this preference. This is advisory; interrupted
+cores remain usable when cleaner home cores are busy or excluded by affinity.
+Before that fallback, try an idle steady CPU elsewhere on the same NUMA node.
+Wakeups and non-wakeup enqueues escaping an IRQ-heavy core can extend
+overflow with a claimed steady CPU when compaction hides the node's remaining
+clean capacity, unless `--no-ovrflw-extend` is set. IPC backoff keeps this IRQ
+preference, using the previous CPU's node while ordinary LAVD handles IPC
+locality.
+
+This preference controls CPU selection. Queue consumption and previous-task
+slice refills can still execute movable work on interrupted cores.
+A busy home or an affinity mask that excludes it falls through to LAVD's
+normal CPU selection and balancing, anchored to a home CPU when one is
+eligible. A busy home can therefore stay on its LLC until LAVD's overload
+balancing justifies spilling. CPU affinity is never changed, and migration
+never changes the home node. Pinned and migration-disabled tasks keep their
+normal placement. Scheduler task dumps report the home node, home and
+preferred LLC masks, packed scores, and changes in wake partners.
 
 When average wall-clock utilization across online CPUs reaches 95%, LAVD
 bypasses home selection and its force-stealing locality restriction. Normal
-LAVD placement and balancing take over until utilization falls below that
-threshold. The signal is smoothed by the 10 ms statistics updates, so filling
-a compacted active CPU set alone does not disable homes. Runtime accounting
-and home resizing continue during saturation.
+LAVD placement and balancing take over, retaining same-node IRQ avoidance,
+until utilization falls below that threshold. The signal is smoothed by the
+10 ms statistics updates, so filling a compacted active CPU set alone does
+not disable homes. Runtime accounting and home resizing continue during
+saturation.
 
 Runtime counters and homes live in arenas. Each task reserves a group
 allocation during sleepable initialization, then publishes or joins a group

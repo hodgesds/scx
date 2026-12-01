@@ -596,12 +596,12 @@ impl<'a> Scheduler<'a> {
 
         // Initialize CPU topology with CLI arguments
         let order = CpuOrder::new(opts.topology.as_ref(), opts.no_use_em).unwrap();
-        Self::init_cpus(&mut skel, &order);
-        Self::init_cpdoms(&mut skel, &order);
         let soft_affinity = opts
             .soft_partitioning
             .then(|| soft_affinity::SoftAffinity::new(&order))
             .transpose()?;
+        Self::init_cpus(&mut skel, &order);
+        Self::init_cpdoms(&mut skel, &order);
 
         // When there are multiple domains, hook the execve() syscall family
         // to enable aggressive cross-domain migration when execve() is called.
