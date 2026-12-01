@@ -603,12 +603,14 @@ __hidden s32 soft_affinity_pick_steady(struct pick_ctx *ctx, s32 node,
 	struct bpf_cpumask *steady = soft_affinity_cpumask;
 	struct cpu_ctx *prevc = get_cpu_ctx_id(ctx->prev_cpu);
 	bool big = is_perf_cri(ctx->taskc);
+	bool allowed = false;
 	s32 cpu;
 	int tier, dom;
 
 	if (node < 0 || !mask || !eligible || !steady ||
 	    bpf_cpumask_empty(cast_mask(steady)))
 		return -ENOENT;
+	ctx->soft_node_overflow = false;
 	bpf_for(tier, 0, 4) {
 		bool outside = tier >= 2;
 		bool other_type = tier % 2;
@@ -631,6 +633,10 @@ __hidden s32 soft_affinity_pick_steady(struct pick_ctx *ctx, s32 node,
 			if (!cpdc || !cpdc->is_valid || cpdc->numa_id != node ||
 			    (!other_type && cpdc->is_big != big))
 				continue;
+			struct bpf_cpumask *dom_mask = MEMBER_VPTR(cpdom_cpumask, [dom]);
+
+			if (dom_mask && bpf_cpumask_intersects(cast_mask(dom_mask), cast_mask(mask)))
+				allowed = true;
 			if (prevc && prevc->cpdom_id == dom &&
 			    bpf_cpumask_test_cpu(ctx->prev_cpu, cast_mask(mask)) &&
 			    claim_idle_cpu(ctx->prev_cpu))
@@ -638,13 +644,187 @@ __hidden s32 soft_affinity_pick_steady(struct pick_ctx *ctx, s32 node,
 			else
 				cpu = pick_idle_cpu_in(dom, cast_mask(mask), 0);
 			if (cpu >= 0) {
+				ctx->soft_node_overflow = outside;
 				if (outside)
 					ovrflw_test_and_set(ctx->ovrflw, cpu);
 				return cpu;
 			}
 		}
 	}
-	return -ENOENT;
+	return allowed ? -EBUSY : -EACCES;
+}
+
+/* A guarded task must retain its normal forward-progress path. */
+__hidden u8 soft_affinity_dispatch_guard(struct task_struct *p,
+					task_ctx __arg_arena *taskc,
+					struct cpu_ctx *cpuc)
+{
+	if (!enable_soft_partitioning || READ_ONCE(cpuc->soft_affinity_steady))
+		return LAVD_SOFT_DSQ_LOCAL;
+	if (is_kernel_task(p))
+		return LAVD_SOFT_KERNEL;
+	if (is_effectively_pinned(taskc) || is_permanently_pinned(p) ||
+	    is_migration_disabled(p))
+		return LAVD_SOFT_PINNED;
+	if (is_lock_holder(taskc))
+		return LAVD_SOFT_LOCK;
+	if (!soft_affinity_active())
+		return LAVD_SOFT_SATURATED;
+	return LAVD_SOFT_NONE;
+}
+
+/* A refill probe never claims an idle bit; the subsequent enqueue owns it. */
+__hidden __noinline s32 soft_affinity_probe_steady(struct task_struct *p,
+						 task_ctx __arg_arena *taskc,
+						 struct cpu_ctx *cpuc)
+{
+	struct cpdom_ctx *cpdc = MEMBER_VPTR(cpdom_ctxs, [cpuc->cpdom_id]);
+	struct bpf_cpumask *mask = cpuc->temp_mask, *eligible = cpuc->o_mask;
+	struct bpf_cpumask *steady, *active, *overflow;
+	s32 node, cpu = -EACCES;
+	int dom;
+
+	if (!cpdc || !mask || !eligible)
+		return -ENOENT;
+	node = !soft_affinity_ipc_active(taskc) && taskc->home_numa_id >= 0 ?
+		taskc->home_numa_id : cpdc->numa_id;
+	bpf_rcu_read_lock();
+	steady = soft_affinity_cpumask;
+	active = active_cpumask;
+	overflow = ovrflw_cpumask;
+	if (!steady || !active || !overflow) {
+		cpu = -ENOENT;
+		goto out;
+	}
+	bpf_cpumask_and(mask, cast_mask(steady), p->cpus_ptr);
+	if (no_ovrflw_extend) {
+		bpf_cpumask_or(eligible, cast_mask(active), cast_mask(overflow));
+		bpf_cpumask_and(mask, cast_mask(mask), cast_mask(eligible));
+	}
+	bpf_for(dom, 0, nr_cpdoms) {
+		struct bpf_cpumask *dom_mask, *idle;
+		s32 pick;
+
+		if (dom >= LAVD_CPDOM_MAX_NR)
+			break;
+		cpdc = MEMBER_VPTR(cpdom_ctxs, [dom]);
+		dom_mask = MEMBER_VPTR(cpdom_cpumask, [dom]);
+		idle = MEMBER_VPTR(cpdom_idle_cpumask, [dom]);
+		if (!cpdc || !cpdc->is_valid || cpdc->numa_id != node || !dom_mask || !idle)
+			continue;
+		if (!bpf_cpumask_intersects(cast_mask(dom_mask), cast_mask(mask)))
+			continue;
+		cpu = -EBUSY;
+		pick = bpf_cpumask_any_and_distribute(cast_mask(idle), cast_mask(mask));
+		if (pick >= 0 && pick < nr_cpu_ids) {
+			cpu = pick;
+			break;
+		}
+	}
+out:
+	bpf_rcu_read_unlock();
+	return cpu;
+}
+
+/*
+ * Redirect one task per consume attempt, then retain normal local fallback.
+ * Verify this scalar-only entry separately from the caller's stealing loops.
+ */
+__noinline bool soft_affinity_consume(u64 dsq_id)
+{
+	struct cpu_ctx *cpuc = get_cpu_ctx();
+	struct task_struct *iter_p, *p;
+	u32 scanned = 0;
+	bool moved = false;
+
+	if (!cpuc || !enable_soft_partitioning || READ_ONCE(cpuc->soft_affinity_steady))
+		return scx_bpf_dsq_move_to_local(dsq_id, 0);
+	bpf_rcu_read_lock();
+	bpf_for_each(scx_dsq, iter_p, dsq_id, 0) {
+		task_ctx *taskc;
+		struct cpdom_ctx *cpdc;
+		s32 cpu = cpuc->cpu_id, node;
+		u8 reason;
+
+		if (++scanned > LAVD_SOFT_DISPATCH_SCAN)
+			break;
+		if (!bpf_cpumask_test_cpu(cpuc->cpu_id, iter_p->cpus_ptr))
+			continue;
+		p = bpf_task_from_pid(iter_p->pid);
+		if (!p)
+			continue;
+		taskc = find_task_ctx(p);
+		if (!taskc) {
+			bpf_task_release(p);
+			break;
+		}
+		reason = soft_affinity_dispatch_guard(p, taskc, cpuc);
+		if (reason == LAVD_SOFT_NONE) {
+			struct pick_ctx ctx = {
+				.p = p, .taskc = taskc, .prev_cpu = cpuc->cpu_id,
+				.cpuc_cur = cpuc, .active = active_cpumask,
+				.ovrflw = ovrflw_cpumask,
+			};
+
+			cpdc = MEMBER_VPTR(cpdom_ctxs, [cpuc->cpdom_id]);
+			node = !soft_affinity_ipc_active(taskc) && taskc->home_numa_id >= 0 ?
+				taskc->home_numa_id : cpdc ? cpdc->numa_id : -1;
+			if (ctx.active && ctx.ovrflw)
+				cpu = soft_affinity_pick_steady(&ctx, node, true);
+			else
+				cpu = -ENOENT;
+			if (cpu < 0) {
+				reason = cpu == -EACCES ? LAVD_SOFT_NO_CLEAN_ALLOWED :
+					 LAVD_SOFT_NO_CLEAN_IDLE;
+				cpu = cpuc->cpu_id;
+			} else {
+				reason = LAVD_SOFT_DSQ_REDIRECT;
+			}
+		}
+		/* Advisory diagnostics precede the transfer, which can run immediately. */
+		taskc->soft_source_dsq = dsq_id;
+		taskc->soft_dispatch_reason = reason;
+		if (cpu == cpuc->cpu_id) {
+			/* Preserve the kernel's ordinary local-consumption path. */
+			bpf_task_release(p);
+			break;
+		}
+		moved = scx_bpf_dsq_move(BPF_FOR_EACH_ITER, iter_p,
+					SCX_DSQ_LOCAL_ON | (u32)cpu, 0);
+		if (moved)
+			cpuc->soft_dsq_redirects++;
+		/* Also repair the claimed idle bit after an unsuccessful transfer. */
+		scx_bpf_kick_cpu(cpu, SCX_KICK_IDLE);
+		if (!moved)
+			taskc->soft_dispatch_reason = LAVD_SOFT_MOVE_FAILED;
+		bpf_task_release(p);
+		/* Destroy the iterator before leaving its RCU critical section. */
+		break;
+	}
+	bpf_rcu_read_unlock();
+	return !moved && scx_bpf_dsq_move_to_local(dsq_id, 0);
+}
+
+__hidden void soft_affinity_sample(task_ctx __arg_arena *taskc,
+				  struct task_ctx_x *sample)
+{
+	u64 lo = 0, hi = 0, preferred_lo = 0, preferred_hi = 0;
+
+	sample->home_numa_id = taskc->home_numa_id;
+	sample->pick_reason = taskc->soft_pick_reason;
+	sample->dispatch_reason = taskc->soft_dispatch_reason;
+	sample->soft_ipc = soft_affinity_ipc_active(taskc);
+	sample->soft_home_active = soft_affinity_active() && !sample->soft_ipc;
+	if (taskc->home_numa_id >= 0) {
+		bpf_rcu_read_lock();
+		home_llcs(taskc, &lo, &hi);
+		task_llcs(taskc, lo, hi, &preferred_lo, &preferred_hi);
+		bpf_rcu_read_unlock();
+	}
+	sample->home_llcs[0] = lo;
+	sample->home_llcs[1] = hi;
+	sample->preferred_llcs[0] = preferred_lo;
+	sample->preferred_llcs[1] = preferred_hi;
 }
 
 __hidden s32 soft_affinity_pick(struct pick_ctx *ctx, s64 *home_cpu)

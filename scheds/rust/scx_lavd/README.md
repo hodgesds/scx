@@ -111,8 +111,14 @@ clean capacity, unless `--no-ovrflw-extend` is set. IPC backoff keeps this IRQ
 preference, using the previous CPU's node while ordinary LAVD handles IPC
 locality.
 
-This preference controls CPU selection. Queue consumption and previous-task
-slice refills can still execute movable work on interrupted cores.
+Queue consumption, including stealing, redirects movable work from an
+interrupted core to a claimed clean idle CPU on the same node. Inspect at most
+eight queued tasks per consume attempt, then use normal local consumption.
+Previous-task slice refills probe for clean idle capacity without claiming it.
+When a probe succeeds, return the still-runnable task through the normal
+enqueue picker instead of refilling its slice. Pinned, migration-disabled,
+kernel, and lock-holding tasks retain local progress. Busy or affinity-excluded
+clean CPUs, saturation, and failed transfers use normal consumption or refill.
 A busy home or an affinity mask that excludes it falls through to LAVD's
 normal CPU selection and balancing, anchored to a home CPU when one is
 eligible. A busy home can therefore stay on its LLC until LAVD's overload
@@ -120,6 +126,16 @@ balancing justifies spilling. CPU affinity is never changed, and migration
 never changes the home node. Pinned and migration-disabled tasks keep their
 normal placement. Scheduler task dumps report the home node, home and
 preferred LLC masks, packed scores, and changes in wake partners.
+
+Scheduling samples also report the source DSQ, home and preferred LLC masks,
+fixed CPU pressure, ksoftirqd utilization, online SMT sibling pressure, and
+whether IPC or saturation bypasses homes. CPU selection and dispatch/refill
+reasons distinguish home, same-node, and overflow choices from affinity,
+busy-capacity, pinning, lock, and saturation fallbacks. Per-CPU counters count
+successful queued-task redirects and declined slice refills. These snapshots
+are advisory and can race queue transfers. A source DSQ of `u64::MAX` means a
+slice refill without queue consumption. Pressure values in JSON use 1024 for
+100%; the text detail line prints percentages.
 
 When average wall-clock utilization across online CPUs reaches 95%, LAVD
 bypasses home selection and its force-stealing locality restriction. Normal
@@ -138,3 +154,22 @@ pointers. The last thread removes its group from the index, and RCU defers
 reclamation until outstanding readers finish. Group IDs reject resize commands
 for exited groups after PID reuse. The index admits up to 16384 live groups;
 tasks beyond that limit use their initial LLC home without autosizing.
+
+The ignored runtime regressions attach LAVD only inside a disposable KVM
+guest, using `python3 scheds/rust/scx_lavd/tests/run_vm.py --kernel PATH` from
+the repository root. Supply a readable sched_ext kernel with BPF local IRQ
+save/restore support and access to `/dev/kvm`. The guest has two NUMA nodes and
+SMT, no network, and no host filesystem mounts. It checks continuously runnable
+and queued work, constrained affinity, busy clean cores, CPU hotplug,
+saturation, diagnostic samples, and pressure recovery. Periodic RT load
+exercises the shared fixed-pressure path. Physical NIC IRQ behavior and
+throughput still need live validation.
+
+Pinned tasks bypass IRQ redirection and refill rejection. RT/DL preemption
+preserves an already calculated slice across resume and local-DSQ reenqueue,
+and tick-time slice shrinking cannot extend its remaining budget. A new
+enqueue or in-place refill calculates a fresh slice. This lets competing
+pinned tasks make progress when periodic RT execution is longer than each
+available SCX execution window. The guest also pins its controller, helpers,
+and competing workers to the RT-loaded CPU, and checks both ordinary and soft
+placement, including moving a running worker onto that CPU.

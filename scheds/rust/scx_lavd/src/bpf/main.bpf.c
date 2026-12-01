@@ -934,10 +934,12 @@ s32 BPF_STRUCT_OPS(lavd_select_cpu, struct task_struct *p, s32 prev_cpu,
 			    (cgroup_throttled(p, ictx.taskc, false) == -EAGAIN))
 				goto out;
 			scx_bpf_task_set_dsq_vtime(p, calc_when_to_run(p, ictx.taskc));
+			reset_task_flag(ictx.taskc, LAVD_FLAG_SLICE_CALCULATED);
 			scx_bpf_task_set_slice(p, LAVD_SLICE_MAX_NS_DFL);
 			account_queued_load(ictx.taskc, cpuc->cpdom_id);
 			account_queued_load_pcpu(ictx.taskc,
 						 get_primary_cpu(cpuc->cpu_id));
+			soft_affinity_note_queue(ictx.taskc, SCX_DSQ_LOCAL_ON | cpu_id);
 			scx_bpf_dsq_insert(p, SCX_DSQ_LOCAL, p->scx.slice, 0);
 			goto out;
 		}
@@ -1028,6 +1030,7 @@ void BPF_STRUCT_OPS(lavd_enqueue, struct task_struct *p, u64 enq_flags)
 		scx_bpf_task_set_dsq_vtime(p, calc_when_to_run(p, taskc));
 
 		dsq_id = get_target_dsq_id(p, cpuc, taskc);
+		soft_affinity_note_queue(taskc, dsq_id);
 		scx_bpf_dsq_insert_vtime(p, dsq_id, p->scx.slice,
 					 p->scx.dsq_vtime, enq_flags);
 		goto kick_cpu_out;
@@ -1042,6 +1045,7 @@ void BPF_STRUCT_OPS(lavd_enqueue, struct task_struct *p, u64 enq_flags)
 		reset_task_flag(taskc, LAVD_FLAG_IS_WAKEUP);
 
 	scx_bpf_task_set_dsq_vtime(p, calc_when_to_run(p, taskc));
+	reset_task_flag(taskc, LAVD_FLAG_SLICE_CALCULATED);
 	scx_bpf_task_set_slice(p, LAVD_SLICE_MIN_NS_DFL);
 
 	/*
@@ -1132,6 +1136,7 @@ void BPF_STRUCT_OPS(lavd_enqueue, struct task_struct *p, u64 enq_flags)
 	 */
 	if (can_direct_dispatch(cpuc, is_idle)) {
 		reset_task_flag(taskc, LAVD_FLAG_WARM_CPU);
+		soft_affinity_note_queue(taskc, SCX_DSQ_LOCAL_ON | cpu);
 		scx_bpf_dsq_insert(p, SCX_DSQ_LOCAL_ON | cpu, p->scx.slice,
 				   enq_flags);
 		account_queued_load_pcpu(taskc, get_primary_cpu(cpu));
@@ -1141,11 +1146,13 @@ void BPF_STRUCT_OPS(lavd_enqueue, struct task_struct *p, u64 enq_flags)
 		 * migrate away.
 		 */
 		reset_task_flag(taskc, LAVD_FLAG_WARM_CPU);
+		soft_affinity_note_queue(taskc, cpu_to_dsq(cpu));
 		scx_bpf_dsq_insert_vtime(p, cpu_to_dsq(cpu), p->scx.slice,
 					 p->scx.dsq_vtime, enq_flags);
 		account_queued_load_pcpu(taskc, get_primary_cpu(cpu));
 	} else {
 		dsq_id = get_target_dsq_id(p, cpuc, taskc);
+		soft_affinity_note_queue(taskc, dsq_id);
 		scx_bpf_dsq_insert_vtime(p, dsq_id, p->scx.slice,
 					 p->scx.dsq_vtime, enq_flags);
 		if (dsq_type(dsq_id) == LAVD_DSQ_TYPE_CPU)
@@ -1262,7 +1269,9 @@ int enqueue_cb(struct task_struct __arg_trusted *p, task_ctx *taskc)
 	 * writes it: the kernel lets only the scheduler that owns the task
 	 * change its vtime, and moving the task to another cgroup keeps it.
 	 */
+	reset_task_flag(taskc, LAVD_FLAG_SLICE_CALCULATED);
 	dsq_id = get_target_dsq_id(p, cpuc, taskc);
+	soft_affinity_note_queue(taskc, dsq_id);
 	scx_bpf_dsq_insert_vtime(p, dsq_id, p->scx.slice, p->scx.dsq_vtime, 0);
 	account_queued_load(taskc, cpuc->cpdom_id);
 	if (dsq_type(dsq_id) == LAVD_DSQ_TYPE_CPU)
@@ -1330,10 +1339,32 @@ void consume_prev(struct task_struct *prev, task_ctx *taskc_prev, struct cpu_ctx
 	    scx_cgroup_bw_throttled(NULL, (u64)taskc_prev) == -EAGAIN)
 		return;
 
+	if (enable_soft_partitioning) {
+		u8 reason = is_lock_holder_running(cpuc) ? LAVD_SOFT_LOCK :
+			soft_affinity_dispatch_guard(prev, taskc_prev, cpuc);
+
+		if (reason == LAVD_SOFT_NONE) {
+			s32 cpu = soft_affinity_probe_steady(prev, taskc_prev, cpuc);
+
+			if (cpu >= 0) {
+				/* SCX_OPS_ENQ_LAST returns prev through the ordinary picker. */
+				taskc_prev->soft_dispatch_reason = LAVD_SOFT_REFILL_REQUEUE;
+				cpuc->soft_refill_requeues++;
+				return;
+			}
+			reason = cpu == -EACCES ? LAVD_SOFT_NO_CLEAN_ALLOWED :
+				 LAVD_SOFT_NO_CLEAN_IDLE;
+		}
+		taskc_prev->soft_source_dsq = U64_MAX;
+		taskc_prev->soft_dispatch_reason = reason == LAVD_SOFT_DSQ_LOCAL ?
+			LAVD_SOFT_REFILL : reason;
+	}
+
 	/*
 	 * Refill the time slice.
 	 */
 	scx_bpf_task_set_slice(prev, calc_time_slice(taskc_prev, cpuc));
+	set_task_flag(taskc_prev, LAVD_FLAG_SLICE_CALCULATED);
 
 	/*
 	 * Reset prev task's lock and futex boost count
@@ -1802,10 +1833,15 @@ void BPF_STRUCT_OPS(lavd_running, struct task_struct *p)
 	unaccount_queued_load_pcpu(taskc);
 
 	/*
-	 * Calculate the task's time slice here,
-	 * as it depends on the system load.
+	 * Calculate a new slice after enqueue. A higher-priority class can
+	 * preempt and resume this task without a new enqueue, or bounce it
+	 * through SCX_ENQ_REENQ. Keep the kernel's remaining slice in both
+	 * cases, so repeated RT/DL preemption cannot prevent it from expiring.
 	 */
-	scx_bpf_task_set_slice(p, calc_time_slice(taskc, cpuc));
+	if (!test_task_flag(taskc, LAVD_FLAG_SLICE_CALCULATED)) {
+		scx_bpf_task_set_slice(p, calc_time_slice(taskc, cpuc));
+		set_task_flag(taskc, LAVD_FLAG_SLICE_CALCULATED);
+	}
 
 	/*
 	 * Update the current logical clock.
@@ -2403,6 +2439,7 @@ s32 BPF_STRUCT_OPS_SLEEPABLE(lavd_init_task, struct task_struct *p,
 	WRITE_ONCE(taskc->queued_on_cpu_id, -1);
 	taskc->pid = p->pid;
 	taskc->cgrp_id = args->cgroup->kn->id;
+	reset_task_flag(taskc, LAVD_FLAG_SLICE_CALCULATED);
 
 	/* Per-CPU warmth is task+CPU private -- never inherit it. */
 	taskc->cpu_heat = 0;
@@ -2412,6 +2449,9 @@ s32 BPF_STRUCT_OPS_SLEEPABLE(lavd_init_task, struct task_struct *p,
 	taskc->soft_group = NULL;
 	taskc->soft_group_spare = NULL;
 	taskc->soft_ipc_until = 0;
+	taskc->soft_source_dsq = U64_MAX;
+	taskc->soft_pick_reason = LAVD_SOFT_NONE;
+	taskc->soft_dispatch_reason = LAVD_SOFT_NONE;
 
 	/* Arena allocation may sleep, so reserve before entering the RCU section. */
 	if (enable_soft_partitioning)

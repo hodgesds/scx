@@ -955,6 +955,19 @@ impl<'a> Scheduler<'a> {
             cpu_heat: tx.cpu_heat,
             warm_cpu_id: tx.warm_cpu_id,
             slice_used_wall: tx.last_slice_used_wall,
+            irq_pressure: tx.irq_pressure,
+            ksoftirqd_util: tx.ksoftirqd_util,
+            sibling_irq_pressure: tx.sibling_irq_pressure,
+            home_numa_id: tx.home_numa_id,
+            home_llcs: tx.home_llcs.to_vec(),
+            preferred_llcs: tx.preferred_llcs.to_vec(),
+            pick_reason: stats::placement_reason(tx.pick_reason).into(),
+            dispatch_reason: stats::placement_reason(tx.dispatch_reason).into(),
+            soft_steady: tx.soft_steady,
+            soft_ipc: tx.soft_ipc,
+            soft_home_active: tx.soft_home_active,
+            irq_dsq_redirects: tx.irq_dsq_redirects,
+            irq_refill_requeues: tx.irq_refill_requeues,
         }) {
             Ok(()) | Err(TrySendError::Full(_)) => 0,
             Err(e) => panic!("failed to send on intrspc_tx ({})", e),
@@ -1321,6 +1334,9 @@ fn main(mut opts: Opts) -> Result<()> {
 }
 
 #[cfg(test)]
+mod soft_affinity_runtime_tests;
+
+#[cfg(test)]
 mod soft_affinity_tests {
     use super::*;
 
@@ -1335,6 +1351,8 @@ mod soft_affinity_tests {
     #[test]
     #[ignore = "requires BPF privileges and a kernel supporting LAVD; loads without attaching"]
     fn load_soft_affinity_programs() -> Result<()> {
+        super::soft_affinity_runtime_tests::init_logging();
+        init_libbpf_logging(Some(PrintLevel::Debug));
         for slots in ["0", "4"] {
             load_with_slots(slots)?;
         }

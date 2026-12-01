@@ -168,6 +168,7 @@ enum consts_flags {
 	LAVD_FLAG_DOMAIN_PINNED		= (0x1 << 15), /* task's cpumask is confined to a single compute domain */
 	LAVD_FLAG_IS_EFFECTIVELY_PINNED	= (0x1 << 16), /* effective cpumask weight is 1 (permanent or migrate-disable) */
 	LAVD_FLAG_WARM_CPU		= (0x1 << 17), /* wait on the previous CPU: enqueue on its per-CPU DSQ */
+	LAVD_FLAG_SLICE_CALCULATED	= (0x1 << 18), /* preserve the remaining slice until the next enqueue */
 };
 
 #define LAVD_MASK_MIGRATION		(LAVD_FLAG_MIGRATION_AGGRESSIVE)
@@ -281,6 +282,9 @@ struct task_ctx {
 	/* Private reservation until running() publishes or joins a group. */
 	struct soft_affinity_group __arena *soft_group_spare;
 	struct soft_llc_state llc_history;
+	u64	soft_source_dsq;	/* queue used by the last enqueue, U64_MAX for refill */
+	u8	soft_pick_reason;
+	u8	soft_dispatch_reason;
 } __attribute__((aligned(CACHELINE_SIZE)));
 
 /*
@@ -487,6 +491,8 @@ struct cpu_ctx {
 	volatile u32	nr_x_migration;
 	volatile u32	nr_perf_cri;
 	volatile u32	nr_lat_cri;
+	u64		soft_dsq_redirects;
+	u64		soft_refill_requeues;
 	volatile u32	avg_util_wall;	/* average of the CPU utilization (based on wall clock time) */
 	volatile u32	cur_util_wall;	/* CPU utilization of the current interval (based on wall clock time) */
 	volatile u32	avg_util_invr;	/* average of the scaled CPU utilization, which is capacity and frequency invariant. */
@@ -1021,6 +1027,7 @@ struct pick_ctx {
 	bool o_empty:1;
 	bool is_task_big:1;
 	bool affinitized:1; /* is_affinitized(), set by init_ao_masks() */
+	bool soft_node_overflow:1;
 };
 
 
@@ -1033,6 +1040,16 @@ bool claim_idle_cpu(s32 cpu);
 bool is_cpu_hinted_idle(struct cpu_ctx *cpuc);
 
 extern const volatile bool enable_soft_partitioning;
+
+static __always_inline void soft_affinity_note_queue(task_ctx __arg_arena *taskc,
+						    u64 dsq_id)
+{
+	if (enable_soft_partitioning) {
+		taskc->soft_source_dsq = dsq_id;
+		if (taskc->soft_dispatch_reason != LAVD_SOFT_REFILL_REQUEUE)
+			taskc->soft_dispatch_reason = LAVD_SOFT_NORMAL;
+	}
+}
 
 static __always_inline bool soft_affinity_active(void)
 {
@@ -1064,6 +1081,12 @@ void soft_affinity_wake(struct task_struct *p, task_ctx __arg_arena *wakee,
 void soft_affinity_exit(task_ctx __arg_arena *taskc);
 s32 soft_affinity_pick(struct pick_ctx *ctx, s64 *home_cpu);
 s32 soft_affinity_pick_steady(struct pick_ctx *ctx, s32 node, bool extend_ovrflw);
+s32 soft_affinity_probe_steady(struct task_struct *p, task_ctx *taskc,
+			      struct cpu_ctx *cpuc);
+bool soft_affinity_consume(u64 dsq_id);
+void soft_affinity_sample(task_ctx *taskc, struct task_ctx_x *sample);
+u8 soft_affinity_dispatch_guard(struct task_struct *p, task_ctx *taskc,
+			       struct cpu_ctx *cpuc);
 bool soft_affinity_cpu_home(task_ctx __arg_arena *taskc, s32 cpu);
 void soft_affinity_dump(task_ctx __arg_arena *taskc);
 

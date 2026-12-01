@@ -15,6 +15,34 @@ use scx_stats_derive::stat_doc;
 use serde::Deserialize;
 use serde::Serialize;
 
+fn unknown_node() -> i16 {
+    -1
+}
+
+pub fn placement_reason(reason: u8) -> &'static str {
+    use crate::bpf_intf::*;
+    match u32::from(reason) {
+        LAVD_SOFT_NONE => "none",
+        LAVD_SOFT_HOME => "home",
+        LAVD_SOFT_NODE => "node",
+        LAVD_SOFT_OVERFLOW => "overflow",
+        LAVD_SOFT_WARM => "warm",
+        LAVD_SOFT_NORMAL => "normal",
+        LAVD_SOFT_PINNED => "pinned",
+        LAVD_SOFT_KERNEL => "kernel",
+        LAVD_SOFT_LOCK => "lock",
+        LAVD_SOFT_SATURATED => "saturated",
+        LAVD_SOFT_NO_CLEAN_ALLOWED => "affinity",
+        LAVD_SOFT_NO_CLEAN_IDLE => "busy",
+        LAVD_SOFT_DSQ_LOCAL => "dsq_local",
+        LAVD_SOFT_DSQ_REDIRECT => "dsq_redirect",
+        LAVD_SOFT_REFILL => "refill",
+        LAVD_SOFT_REFILL_REQUEUE => "refill_requeue",
+        LAVD_SOFT_MOVE_FAILED => "move_failed",
+        _ => "unknown",
+    }
+}
+
 #[stat_doc]
 #[derive(Clone, Debug, Default, Serialize, Deserialize, Stats)]
 #[stat(top)]
@@ -196,7 +224,7 @@ pub struct SchedSample {
     pub dom_pinned_util_invr: u64,
     #[stat(desc = "Number of active CPUs when core compaction is enabled")]
     pub nr_active: u32,
-    #[stat(desc = "DSQ ID where this task was dispatched from")]
+    #[stat(desc = "Source DSQ in soft mode (u64::MAX for refill), otherwise compute domain")]
     pub dsq_id: u64,
     #[stat(desc = "Consume latency of this DSQ (shows how contended the DSQ is)")]
     pub dsq_consume_lat: u64,
@@ -212,6 +240,45 @@ pub struct SchedSample {
     pub cpu_heat: u16,
     #[stat(desc = "CPU the per-CPU warmth belongs to")]
     pub warm_cpu_id: u16,
+    #[serde(default)]
+    #[stat(desc = "Smoothed IRQ/steal/RT/DL plus ksoftirqd pressure [0, 1024]")]
+    pub irq_pressure: u32,
+    #[serde(default)]
+    #[stat(desc = "Smoothed ksoftirqd utilization [0, 1024]")]
+    pub ksoftirqd_util: u32,
+    #[serde(default)]
+    #[stat(desc = "Online SMT sibling's fixed CPU pressure [0, 1024]")]
+    pub sibling_irq_pressure: u32,
+    #[serde(default = "unknown_node")]
+    #[stat(desc = "Fixed home NUMA node, -1 when not observed")]
+    pub home_numa_id: i16,
+    #[serde(default)]
+    #[stat(desc = "Home LLC bitmask, low word then high word")]
+    pub home_llcs: Vec<u64>,
+    #[serde(default)]
+    #[stat(desc = "Preferred LLC bitmask filtered against the current home")]
+    pub preferred_llcs: Vec<u64>,
+    #[serde(default)]
+    #[stat(desc = "Last CPU selection reason")]
+    pub pick_reason: String,
+    #[serde(default)]
+    #[stat(desc = "Last dispatch or slice refill reason")]
+    pub dispatch_reason: String,
+    #[serde(default)]
+    #[stat(desc = "This CPU and its online SMT sibling have low fixed pressure")]
+    pub soft_steady: u8,
+    #[serde(default)]
+    #[stat(desc = "Cross-process IPC backoff is active")]
+    pub soft_ipc: u8,
+    #[serde(default)]
+    #[stat(desc = "Home placement is enabled outside IPC and saturation bypass")]
+    pub soft_home_active: u8,
+    #[serde(default)]
+    #[stat(desc = "Queued tasks redirected from this CPU to a clean idle CPU")]
+    pub irq_dsq_redirects: u64,
+    #[serde(default)]
+    #[stat(desc = "Slice refills declined on this CPU to repick a clean idle CPU")]
+    pub irq_refill_requeues: u64,
 }
 
 impl SchedSample {
@@ -308,7 +375,62 @@ impl SchedSample {
             self.cpu_heat,
             self.warm_cpu_id,
         )?;
+        if self.home_numa_id >= 0 && !self.pick_reason.is_empty() {
+            let word = |mask: &[u64], index: usize| mask.get(index).copied().unwrap_or(0);
+            writeln!(
+                w,
+                "  soft: node={} home={:x}:{:016x} pref={:x}:{:016x} irq={}% ksoft={}% sibirq={}% steady={} ipc={} active={} pick={} dispatch={} redirects={} requeues={}",
+                self.home_numa_id,
+                word(&self.home_llcs, 1),
+                word(&self.home_llcs, 0),
+                word(&self.preferred_llcs, 1),
+                word(&self.preferred_llcs, 0),
+                self.irq_pressure * 100 / 1024,
+                self.ksoftirqd_util * 100 / 1024,
+                self.sibling_irq_pressure * 100 / 1024,
+                self.soft_steady != 0,
+                self.soft_ipc != 0,
+                self.soft_home_active != 0,
+                self.pick_reason,
+                self.dispatch_reason,
+                self.irq_dsq_redirects,
+                self.irq_refill_requeues,
+            )?;
+        }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use scx_stats::serde_json;
+
+    #[test]
+    fn older_samples_remain_readable() {
+        let mut sample = serde_json::to_value(SchedSample::default()).unwrap();
+        for field in [
+            "irq_pressure",
+            "ksoftirqd_util",
+            "sibling_irq_pressure",
+            "home_numa_id",
+            "home_llcs",
+            "preferred_llcs",
+            "pick_reason",
+            "dispatch_reason",
+            "soft_steady",
+            "soft_ipc",
+            "soft_home_active",
+            "irq_dsq_redirects",
+            "irq_refill_requeues",
+        ] {
+            sample.as_object_mut().unwrap().remove(field);
+        }
+        let sample: SchedSample = serde_json::from_value(sample).unwrap();
+        assert_eq!(sample.home_numa_id, -1);
+        let mut output = Vec::new();
+        sample.format(&mut output).unwrap();
+        assert!(!String::from_utf8(output).unwrap().contains("soft:"));
     }
 }
 

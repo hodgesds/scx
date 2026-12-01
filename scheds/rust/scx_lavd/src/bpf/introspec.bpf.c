@@ -8,6 +8,7 @@
 #include "intf.h"
 #include "lavd.bpf.h"
 #include "power.bpf.h"
+#include "util.bpf.h"
 #include <errno.h>
 #include <stdbool.h>
 #include <bpf/bpf_core_read.h>
@@ -84,7 +85,7 @@ int submit_task_ctx(struct task_struct *p, task_ctx __arg_arena *taskc, u32 cpu_
 	m->taskc_x.dom_pinned_util_wall = s2p(cpuc->avg_dom_pinned_util_wall);
 	m->taskc_x.dom_pinned_util_invr = s2p(cpuc->avg_dom_pinned_util_invr);
 	m->taskc_x.nr_active = sys_stat.nr_active;
-	m->taskc_x.dsq_id = cpdomc->id;
+	m->taskc_x.dsq_id = enable_soft_partitioning ? taskc->soft_source_dsq : cpdomc->id;
 	m->taskc_x.dsq_consume_lat = cpdomc->dsq_consume_lat;
 	m->taskc_x.last_slice_used_wall = taskc->last_slice_used_wall;
 	m->taskc_x.lat_headroom = cpuc->lat_headroom;
@@ -94,6 +95,19 @@ int submit_task_ctx(struct task_struct *p, task_ctx __arg_arena *taskc, u32 cpu_
 	m->taskc_x.cpu_heat = taskc->cpu_heat;
 	m->taskc_x.warm_cpu_id = taskc->cpu_heat ? (u16)taskc->cpu_id :
 						   (u16)LAVD_CPU_ID_NONE;
+	m->taskc_x.irq_pressure = READ_ONCE(cpuc->soft_irq_pressure);
+	m->taskc_x.ksoftirqd_util = READ_ONCE(cpuc->avg_ksoftirqd_util_wall);
+	m->taskc_x.sibling_irq_pressure = 0;
+	if (is_smt_active) {
+		struct cpu_ctx *sibling = get_cpu_ctx_id(get_sibling_cpu(cpu_id));
+
+		if (sibling && READ_ONCE(sibling->is_online))
+			m->taskc_x.sibling_irq_pressure = READ_ONCE(sibling->soft_irq_pressure);
+	}
+	m->taskc_x.soft_steady = READ_ONCE(cpuc->soft_affinity_steady);
+	m->taskc_x.irq_dsq_redirects = cpuc->soft_dsq_redirects;
+	m->taskc_x.irq_refill_requeues = cpuc->soft_refill_requeues;
+	soft_affinity_sample(taskc, &m->taskc_x);
 
 	bpf_ringbuf_submit(m, 0);
 

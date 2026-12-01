@@ -273,7 +273,8 @@ static bool consume_dsq(struct cpdom_ctx *cpdomc, u64 dsq_id)
 	/*
 	 * Try to consume a task on the associated DSQ.
 	 */
-	ret = scx_bpf_dsq_move_to_local(dsq_id, 0);
+	ret = enable_soft_partitioning ? soft_affinity_consume(dsq_id) :
+					 scx_bpf_dsq_move_to_local(dsq_id, 0);
 
 	if (is_monitored)
 		cpdomc->dsq_consume_lat = time_delta(bpf_ktime_get_ns(), before);
@@ -756,7 +757,8 @@ bool consume_task(u64 cpdom_id)
 				peek_dsq_vtime(cpu_dsq_id) : U64_MAX };
 	dsqs[1] = (struct dsq_entry){
 			cpdom_dsq_id,
-			(use_cpdom_dsq() && can_consume_steady_dsq(cpdomc)) ?
+			(use_cpdom_dsq() &&
+			 (enable_soft_partitioning || can_consume_steady_dsq(cpdomc))) ?
 				peek_dsq_vtime(cpdom_dsq_id) : U64_MAX };
 	dsqs[2] = (struct dsq_entry){
 			cpdom_turb_dsq_id,
