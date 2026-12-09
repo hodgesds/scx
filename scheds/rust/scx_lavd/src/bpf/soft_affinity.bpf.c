@@ -12,18 +12,20 @@
 const volatile bool enable_soft_partitioning;
 const volatile u8 soft_affinity_slots;
 private(LAVD_SOFT) struct bpf_cpumask __kptr *soft_affinity_cpumask;
+/* Advisory physical-cache owners, mirrored onto their virtual LLCs. */
+u32 soft_llc_owner[LAVD_CPDOM_MAX_NR];
 
 _Static_assert(LAVD_SOFT_LLC_WORDS == 2, "home snapshots require two LLC words");
 _Static_assert(LAVD_SOFT_CPU_SCALE == LAVD_SCALE, "CPU capacity units must match");
 
 struct soft_affinity_group {
-	u64 runtime;
 	u64 llcs[LAVD_SOFT_LLC_WORDS];
 	u64 id;
 	u32 refs;
 	u32 seq;
 	struct soft_affinity_key key;
 	u8 initial_llc;
+	u64 runtime_by_llc[LAVD_CPDOM_MAX_NR] __attribute__((aligned(CACHELINE_SIZE)));
 };
 
 struct {
@@ -340,7 +342,8 @@ __hidden void soft_affinity_running(struct task_struct *p,
 		guard(scx_spin_lock_irqsave)(&group_lock);
 		group = lookup_group(&key);
 		if (!group && new) {
-			new->runtime = 0;
+			__builtin_memset(new->runtime_by_llc, 0,
+					 sizeof(new->runtime_by_llc));
 			new->llcs[0] = new->llcs[1] = 0;
 			new->refs = 0;
 			new->seq = 0;
@@ -368,15 +371,16 @@ __hidden void soft_affinity_running(struct task_struct *p,
 		scx_free(&group_allocator, new);
 }
 
-__hidden void soft_affinity_account(task_ctx __arg_arena *taskc, u64 runtime)
+__hidden void soft_affinity_account(task_ctx __arg_arena *taskc, u64 runtime,
+				   u8 llc)
 {
 	struct soft_affinity_group __arena *group;
 
 	bpf_rcu_read_lock();
 	group = READ_ONCE(taskc->soft_group);
 	if (runtime) {
-		if (group)
-			__sync_fetch_and_add(&group->runtime, runtime);
+		if (group && llc < LAVD_CPDOM_MAX_NR)
+			__sync_fetch_and_add(&group->runtime_by_llc[llc], runtime);
 		if (!soft_affinity_ipc_active(taskc))
 			__sync_fetch_and_add(&taskc->llc_history.pending_runtime, runtime);
 	}
@@ -555,7 +559,7 @@ __hidden bool soft_affinity_cpu_home(task_ctx __arg_arena *taskc, s32 cpu)
 	if (taskc->home_numa_id < 0 || !cpuc)
 		return false;
 	cpdc = MEMBER_VPTR(cpdom_ctxs, [cpuc->cpdom_id]);
-	if (!cpdc || !cpdc->is_valid || cpdc->numa_id != taskc->home_numa_id)
+	if (!cpdc || !cpdc->is_valid)
 		return false;
 	home_llcs(taskc, &lo, &hi);
 	task_llcs(taskc, lo, hi, &lo, &hi);
@@ -563,26 +567,26 @@ __hidden bool soft_affinity_cpu_home(task_ctx __arg_arena *taskc, s32 cpu)
 				   hi & (1ULL << (cpuc->llc_id - 64));
 }
 
-static s32 pick_home_idle_cpu(struct pick_ctx *ctx, struct bpf_cpumask *mask,
+static s32 pick_home_idle_cpu(s32 prev_cpu, struct bpf_cpumask *mask,
 			      u64 scope)
 {
 	s32 cpu;
 	int dom;
 
 	/* Preserve CPU warmth within a home, with the same SMT preference as LAVD. */
-	if (ctx->prev_cpu >= 0 &&
-	    bpf_cpumask_test_cpu(ctx->prev_cpu, cast_mask(mask))) {
+	if (prev_cpu >= 0 &&
+	    bpf_cpumask_test_cpu(prev_cpu, cast_mask(mask))) {
 		bool usable = true;
 
 		if ((scope & SCX_PICK_IDLE_CORE) && is_smt_active) {
-			struct cpu_ctx *prevc = get_cpu_ctx_id(ctx->prev_cpu);
+			struct cpu_ctx *prevc = get_cpu_ctx_id(prev_cpu);
 			struct bpf_cpumask *idle = prevc ?
 				MEMBER_VPTR(cpdom_idle_smtmask, [prevc->cpdom_id]) : NULL;
 
-			usable = idle && bpf_cpumask_test_cpu(ctx->prev_cpu, cast_mask(idle));
+			usable = idle && bpf_cpumask_test_cpu(prev_cpu, cast_mask(idle));
 		}
-		if (usable && claim_idle_cpu(ctx->prev_cpu))
-			return ctx->prev_cpu;
+		if (usable && claim_idle_cpu(prev_cpu))
+			return prev_cpu;
 	}
 	bpf_for(dom, 0, nr_cpdoms) {
 		if (dom >= LAVD_CPDOM_MAX_NR)
@@ -594,55 +598,119 @@ static s32 pick_home_idle_cpu(struct pick_ctx *ctx, struct bpf_cpumask *mask,
 	return -ENOENT;
 }
 
-/* IRQ avoidance survives IPC backoff without changing the task's NUMA home. */
-__hidden s32 soft_affinity_pick_steady(struct pick_ctx *ctx, s32 node,
+static u32 cache_owner(u8 llc)
+{
+	u32 *owner = MEMBER_VPTR(soft_llc_owner, [llc]);
+
+	return owner ? READ_ONCE(*owner) : 0;
+}
+
+static bool cache_owned_by_other(const struct task_struct *p, u8 llc)
+{
+	u32 owner = cache_owner(llc);
+
+	return owner && owner != p->tgid;
+}
+
+enum {
+	SOFT_DOMAIN_REMOTE = 1,
+	SOFT_DOMAIN_OTHER_TYPE = 2,
+	SOFT_DOMAIN_BIG = 4,
+	SOFT_DOMAIN_SHARE = 8,
+	SOFT_DOMAIN_AVOID_OWNER = 16,
+};
+
+/* Keep topology branches out of the mask-building loop's verifier state. */
+__noinline bool soft_domain_matches(u32 id, s32 node, u32 tgid, u32 flags)
+{
+	struct cpdom_ctx *cpdc = MEMBER_VPTR(cpdom_ctxs, [id]);
+	u32 owner;
+
+	if (!cpdc || !cpdc->is_valid ||
+	    ((cpdc->numa_id != node) != !!(flags & SOFT_DOMAIN_REMOTE)))
+		return false;
+	if (!(flags & SOFT_DOMAIN_OTHER_TYPE) &&
+	    cpdc->is_big != !!(flags & SOFT_DOMAIN_BIG))
+		return false;
+	if (!(flags & SOFT_DOMAIN_SHARE) && READ_ONCE(cpdc->is_stealee))
+		return false;
+	owner = cache_owner(cpdc->llc_id);
+	if ((flags & SOFT_DOMAIN_AVOID_OWNER) && !(flags & SOFT_DOMAIN_SHARE) &&
+	    owner && owner != tgid)
+		return false;
+	return true;
+}
+
+/* Dispatch needs only these fields, rather than the full picker context. */
+struct soft_capacity_ctx {
+	const struct task_struct *p;
+	task_ctx *taskc;
+	struct cpu_ctx *cpuc_cur;
+	struct bpf_cpumask *active;
+	struct bpf_cpumask *ovrflw;
+	s32 prev_cpu;
+	bool soft_node_overflow;
+};
+
+/* Search unclaimed clean capacity before sharing another process's cache. */
+static __noinline s32 pick_steady_capacity(struct soft_capacity_ctx *ctx, s32 node,
 				      bool extend_ovrflw)
 {
 	struct bpf_cpumask *mask = ctx->cpuc_cur->temp_mask;
 	struct bpf_cpumask *eligible = ctx->cpuc_cur->o_mask;
 	struct bpf_cpumask *steady = soft_affinity_cpumask;
-	struct cpu_ctx *prevc = get_cpu_ctx_id(ctx->prev_cpu);
 	bool big = is_perf_cri(ctx->taskc);
+	bool avoid_owners = soft_affinity_active() &&
+		!soft_affinity_ipc_active(ctx->taskc) && !(ctx->p->flags & PF_KTHREAD);
 	bool allowed = false;
 	s32 cpu;
-	int tier, dom;
+	int pass, tier, dom;
 
 	if (node < 0 || !mask || !eligible || !steady ||
 	    bpf_cpumask_empty(cast_mask(steady)))
 		return -ENOENT;
 	ctx->soft_node_overflow = false;
-	bpf_for(tier, 0, 4) {
-		bool outside = tier >= 2;
-		bool other_type = tier % 2;
+	bpf_for(pass, 0, 2) {
+		bool outside = pass != 0;
 
 		if (outside && (!extend_ovrflw || no_ovrflw_extend))
 			break;
 		bpf_cpumask_or(eligible, cast_mask(ctx->active), cast_mask(ctx->ovrflw));
 		bpf_cpumask_and(eligible, cast_mask(eligible), cast_mask(steady));
 		if (outside)
-			bpf_cpumask_xor(mask, cast_mask(steady), cast_mask(eligible));
-		else
-			bpf_cpumask_copy(mask, cast_mask(eligible));
-		bpf_cpumask_and(mask, cast_mask(mask), ctx->p->cpus_ptr);
-		bpf_for(dom, 0, nr_cpdoms) {
-			struct cpdom_ctx *cpdc;
+			bpf_cpumask_xor(eligible, cast_mask(steady), cast_mask(eligible));
+		bpf_for(tier, 0, 8) {
+			bool remote = (tier % 4) >= 2;
+			bool other_type = tier % 2;
+			bool share_owned = tier >= 4;
+			u32 flags = (remote ? SOFT_DOMAIN_REMOTE : 0) |
+				(other_type ? SOFT_DOMAIN_OTHER_TYPE : 0) |
+				(big ? SOFT_DOMAIN_BIG : 0) |
+				(share_owned ? SOFT_DOMAIN_SHARE : 0) |
+				(avoid_owners ? SOFT_DOMAIN_AVOID_OWNER : 0);
 
-			if (dom >= LAVD_CPDOM_MAX_NR)
+			if (!avoid_owners && share_owned)
 				break;
-			cpdc = MEMBER_VPTR(cpdom_ctxs, [dom]);
-			if (!cpdc || !cpdc->is_valid || cpdc->numa_id != node ||
-			    (!other_type && cpdc->is_big != big))
-				continue;
-			struct bpf_cpumask *dom_mask = MEMBER_VPTR(cpdom_cpumask, [dom]);
+			bpf_cpumask_clear(mask);
+			bpf_for(dom, 0, nr_cpdoms) {
+				struct bpf_cpumask *dom_mask;
 
-			if (dom_mask && bpf_cpumask_intersects(cast_mask(dom_mask), cast_mask(mask)))
-				allowed = true;
-			if (prevc && prevc->cpdom_id == dom &&
-			    bpf_cpumask_test_cpu(ctx->prev_cpu, cast_mask(mask)) &&
-			    claim_idle_cpu(ctx->prev_cpu))
-				cpu = ctx->prev_cpu;
-			else
-				cpu = pick_idle_cpu_in(dom, cast_mask(mask), 0);
+				if (dom >= LAVD_CPDOM_MAX_NR)
+					break;
+				if (!soft_domain_matches(dom, node, ctx->p->tgid, flags))
+					continue;
+				dom_mask = MEMBER_VPTR(cpdom_cpumask, [dom]);
+				if (dom_mask)
+					bpf_cpumask_or(mask, cast_mask(mask), cast_mask(dom_mask));
+			}
+			bpf_cpumask_and(mask, cast_mask(mask), cast_mask(eligible));
+			bpf_cpumask_and(mask, cast_mask(mask), ctx->p->cpus_ptr);
+			if (bpf_cpumask_empty(cast_mask(mask)))
+				continue;
+			allowed = true;
+			cpu = pick_home_idle_cpu(ctx->prev_cpu, mask, SCX_PICK_IDLE_CORE);
+			if (cpu < 0)
+				cpu = pick_home_idle_cpu(ctx->prev_cpu, mask, 0);
 			if (cpu >= 0) {
 				ctx->soft_node_overflow = outside;
 				if (outside)
@@ -654,12 +722,30 @@ __hidden s32 soft_affinity_pick_steady(struct pick_ctx *ctx, s32 node,
 	return allowed ? -EBUSY : -EACCES;
 }
 
+__hidden s32 soft_affinity_pick_steady(struct pick_ctx *ctx, s32 node,
+				      bool extend_ovrflw)
+{
+	struct soft_capacity_ctx capacity = {
+		.p = ctx->p, .taskc = ctx->taskc, .cpuc_cur = ctx->cpuc_cur,
+		.active = ctx->active, .ovrflw = ctx->ovrflw,
+		.prev_cpu = ctx->prev_cpu,
+	};
+	s32 cpu = pick_steady_capacity(&capacity, node, extend_ovrflw);
+
+	ctx->soft_node_overflow = capacity.soft_node_overflow;
+	return cpu;
+}
+
 /* A guarded task must retain its normal forward-progress path. */
 __hidden u8 soft_affinity_dispatch_guard(struct task_struct *p,
 					task_ctx __arg_arena *taskc,
 					struct cpu_ctx *cpuc)
 {
-	if (!enable_soft_partitioning || READ_ONCE(cpuc->soft_affinity_steady))
+	if (!enable_soft_partitioning)
+		return LAVD_SOFT_DSQ_LOCAL;
+	if (READ_ONCE(cpuc->soft_affinity_steady) &&
+	    (is_kernel_task(p) || soft_affinity_ipc_active(taskc) ||
+	     !cache_owned_by_other(p, cpuc->llc_id)))
 		return LAVD_SOFT_DSQ_LOCAL;
 	if (is_kernel_task(p))
 		return LAVD_SOFT_KERNEL;
@@ -682,7 +768,7 @@ __hidden __noinline s32 soft_affinity_probe_steady(struct task_struct *p,
 	struct bpf_cpumask *mask = cpuc->temp_mask, *eligible = cpuc->o_mask;
 	struct bpf_cpumask *steady, *active, *overflow;
 	s32 node, cpu = -EACCES;
-	int dom;
+	int pass, dom;
 
 	if (!cpdc || !mask || !eligible)
 		return -ENOENT;
@@ -701,24 +787,29 @@ __hidden __noinline s32 soft_affinity_probe_steady(struct task_struct *p,
 		bpf_cpumask_or(eligible, cast_mask(active), cast_mask(overflow));
 		bpf_cpumask_and(mask, cast_mask(mask), cast_mask(eligible));
 	}
-	bpf_for(dom, 0, nr_cpdoms) {
-		struct bpf_cpumask *dom_mask, *idle;
-		s32 pick;
+	bpf_for(pass, 0, 2) {
+		bpf_for(dom, 0, nr_cpdoms) {
+			struct bpf_cpumask *dom_mask, *idle;
+			s32 pick;
 
-		if (dom >= LAVD_CPDOM_MAX_NR)
-			break;
-		cpdc = MEMBER_VPTR(cpdom_ctxs, [dom]);
-		dom_mask = MEMBER_VPTR(cpdom_cpumask, [dom]);
-		idle = MEMBER_VPTR(cpdom_idle_cpumask, [dom]);
-		if (!cpdc || !cpdc->is_valid || cpdc->numa_id != node || !dom_mask || !idle)
-			continue;
-		if (!bpf_cpumask_intersects(cast_mask(dom_mask), cast_mask(mask)))
-			continue;
-		cpu = -EBUSY;
-		pick = bpf_cpumask_any_and_distribute(cast_mask(idle), cast_mask(mask));
-		if (pick >= 0 && pick < nr_cpu_ids) {
-			cpu = pick;
-			break;
+			if (dom >= LAVD_CPDOM_MAX_NR)
+				break;
+			cpdc = MEMBER_VPTR(cpdom_ctxs, [dom]);
+			dom_mask = MEMBER_VPTR(cpdom_cpumask, [dom]);
+			idle = MEMBER_VPTR(cpdom_idle_cpumask, [dom]);
+			if (!cpdc || !cpdc->is_valid ||
+			    ((cpdc->numa_id != node) != (pass != 0)) || !dom_mask || !idle ||
+			    READ_ONCE(cpdc->is_stealee) ||
+			    (!soft_affinity_ipc_active(taskc) && cache_owned_by_other(p, cpdc->llc_id)))
+				continue;
+			if (!bpf_cpumask_intersects(cast_mask(dom_mask), cast_mask(mask)))
+				continue;
+			cpu = -EBUSY;
+			pick = bpf_cpumask_any_and_distribute(cast_mask(idle), cast_mask(mask));
+			if (pick >= 0 && pick < nr_cpu_ids) {
+				cpu = pick;
+				goto out;
+			}
 		}
 	}
 out:
@@ -737,7 +828,8 @@ __noinline bool soft_affinity_consume(u64 dsq_id)
 	u32 scanned = 0;
 	bool moved = false;
 
-	if (!cpuc || !enable_soft_partitioning || READ_ONCE(cpuc->soft_affinity_steady))
+	if (!cpuc || !enable_soft_partitioning ||
+	    (READ_ONCE(cpuc->soft_affinity_steady) && !cache_owner(cpuc->llc_id)))
 		return scx_bpf_dsq_move_to_local(dsq_id, 0);
 	bpf_rcu_read_lock();
 	bpf_for_each(scx_dsq, iter_p, dsq_id, 0) {
@@ -750,6 +842,11 @@ __noinline bool soft_affinity_consume(u64 dsq_id)
 			break;
 		if (!bpf_cpumask_test_cpu(cpuc->cpu_id, iter_p->cpus_ptr))
 			continue;
+		/* Most heads in an owned cache belong to its owner. */
+		if (READ_ONCE(cpuc->soft_affinity_steady) &&
+		    (!cache_owned_by_other(iter_p, cpuc->llc_id) ||
+		     is_kernel_task(iter_p) || is_permanently_pinned(iter_p)))
+			break;
 		p = bpf_task_from_pid(iter_p->pid);
 		if (!p)
 			continue;
@@ -760,7 +857,7 @@ __noinline bool soft_affinity_consume(u64 dsq_id)
 		}
 		reason = soft_affinity_dispatch_guard(p, taskc, cpuc);
 		if (reason == LAVD_SOFT_NONE) {
-			struct pick_ctx ctx = {
+			struct soft_capacity_ctx ctx = {
 				.p = p, .taskc = taskc, .prev_cpu = cpuc->cpu_id,
 				.cpuc_cur = cpuc, .active = active_cpumask,
 				.ovrflw = ovrflw_cpumask,
@@ -770,7 +867,7 @@ __noinline bool soft_affinity_consume(u64 dsq_id)
 			node = !soft_affinity_ipc_active(taskc) && taskc->home_numa_id >= 0 ?
 				taskc->home_numa_id : cpdc ? cpdc->numa_id : -1;
 			if (ctx.active && ctx.ovrflw)
-				cpu = soft_affinity_pick_steady(&ctx, node, true);
+				cpu = pick_steady_capacity(&ctx, node, true);
 			else
 				cpu = -ENOENT;
 			if (cpu < 0) {
@@ -831,6 +928,7 @@ __hidden s32 soft_affinity_pick(struct pick_ctx *ctx, s64 *home_cpu)
 {
 	struct bpf_cpumask *home, *eligible, *scratch, *steady;
 	struct cpdom_ctx *cpdc;
+	struct cpu_ctx *prevc = get_cpu_ctx_id(ctx->prev_cpu);
 	u64 lo, hi, preferred_lo, preferred_hi, primary_lo, primary_hi;
 	u32 primary;
 	bool big;
@@ -852,9 +950,10 @@ __hidden s32 soft_affinity_pick(struct pick_ctx *ctx, s64 *home_cpu)
 	primary_hi = primary >= 64 && primary < 128 ? 1ULL << (primary - 64) : 0;
 	big = is_perf_cri(ctx->taskc);
 	/* IRQ-heavy cores are left to the ordinary fallback after the node search. */
-	bpf_for(attempt, 0, 6)
+	bpf_for(attempt, 0, 12)
 	{
-		bool other_type = attempt >= 3;
+		bool other_type = attempt >= 6;
+		u64 scope = attempt % 6 < 3 ? SCX_PICK_IDLE_CORE : 0;
 		u32 preference = attempt % 3;
 		u64 search_lo = lo, search_hi = hi;
 
@@ -881,7 +980,10 @@ __hidden s32 soft_affinity_pick(struct pick_ctx *ctx, s64 *home_cpu)
 			cpdc = MEMBER_VPTR(cpdom_ctxs, [dom]);
 			mask = MEMBER_VPTR(cpdom_cpumask, [dom]);
 			if (!cpdc || !mask || !cpdc->is_valid ||
-			    cpdc->numa_id != ctx->taskc->home_numa_id ||
+			    (READ_ONCE(cpdc->is_stealee) &&
+			     (!prevc || prevc->cpdom_id != dom)) ||
+			    (!(ctx->p->flags & PF_KTHREAD) &&
+			     cache_owned_by_other(ctx->p, cpdc->llc_id)) ||
 			    (!other_type && cpdc->is_big != big))
 				continue;
 			llc = cpdc->llc_id;
@@ -911,10 +1013,8 @@ __hidden s32 soft_affinity_pick(struct pick_ctx *ctx, s64 *home_cpu)
 			}
 		}
 
-		cpu = pick_home_idle_cpu(ctx, scratch, SCX_PICK_IDLE_CORE);
-		if (cpu >= 0)
-			return cpu;
-		cpu = pick_home_idle_cpu(ctx, scratch, 0);
+		/* Search the whole home for idle cores before sharing an SMT core. */
+		cpu = pick_home_idle_cpu(ctx->prev_cpu, scratch, scope);
 		if (cpu >= 0)
 			return cpu;
 	}
@@ -928,7 +1028,7 @@ int lavd_soft_affinity_cmd(struct soft_affinity_cmd *args)
 	struct soft_affinity_group __arena *group;
 	u64 lo = args->llcs[0], hi = args->llcs[1], valid_lo = 0, valid_hi = 0;
 	u32 seq;
-	int dom;
+	int dom, i;
 
 	if (!enable_soft_partitioning || args->op > LAVD_SOFT_APPLY)
 		return -EINVAL;
@@ -938,7 +1038,15 @@ int lavd_soft_affinity_cmd(struct soft_affinity_cmd *args)
 		return -ENOENT;
 	if (args->op == LAVD_SOFT_SAMPLE) {
 		args->id = group->id;
-		args->runtime = READ_ONCE(group->runtime);
+		args->runtime = 0;
+		/* Syscall contexts require constant-offset writes. */
+		#pragma unroll
+		for (i = 0; i < LAVD_CPDOM_MAX_NR; i++) {
+			u64 runtime = READ_ONCE(group->runtime_by_llc[i]);
+
+			args->runtime_by_llc[i] = runtime;
+			args->runtime += runtime;
+		}
 		args->llcs[0] = READ_ONCE(group->llcs[0]);
 		args->llcs[1] = READ_ONCE(group->llcs[1]);
 		if (!(args->llcs[0] | args->llcs[1])) {
@@ -960,7 +1068,7 @@ int lavd_soft_affinity_cmd(struct soft_affinity_cmd *args)
 		if (dom >= LAVD_CPDOM_MAX_NR)
 			break;
 		cpdc = MEMBER_VPTR(cpdom_ctxs, [dom]);
-		if (!cpdc || !cpdc->is_valid || cpdc->numa_id != key.numa_id)
+		if (!cpdc || !cpdc->is_valid)
 			continue;
 		if (cpdc->llc_id < 64)
 			valid_lo |= 1ULL << cpdc->llc_id;

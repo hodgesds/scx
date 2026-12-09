@@ -613,7 +613,7 @@ static void account_task_runtime(struct task_struct *p,
 			/* This consumes fixed CPU capacity, not movable home demand. */
 			__sync_fetch_and_add(&cpuc->soft_irq_time_wall, task_time_wall);
 		} else {
-			soft_affinity_account(taskc, task_time_wall);
+			soft_affinity_account(taskc, task_time_wall, cpuc->llc_id);
 			/* Dispatch refills accumulate; subject callbacks learn locality. */
 			if (may_resolve)
 				soft_affinity_learn(taskc, cpuc);

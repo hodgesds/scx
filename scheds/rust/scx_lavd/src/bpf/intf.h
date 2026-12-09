@@ -87,6 +87,7 @@ struct soft_affinity_cmd {
 	u64 id;
 	u64 runtime;
 	u64 llcs[LAVD_SOFT_LLC_WORDS];
+	u64 runtime_by_llc[LAVD_CPDOM_MAX_NR];
 };
 
 /*
@@ -169,6 +170,7 @@ struct task_ctx_x {
 	u32	irq_pressure;	/* IRQ/steal/RT/DL plus ksoftirqd, [0, 1024] */
 	u32	ksoftirqd_util;	/* smoothed ksoftirqd utilization, [0, 1024] */
 	u32	sibling_irq_pressure;
+	u32	soft_owner_tgid;	/* dominant process on this physical LLC, or zero */
 	s16	home_numa_id;
 	u64	home_llcs[LAVD_SOFT_LLC_WORDS];
 	u64	preferred_llcs[LAVD_SOFT_LLC_WORDS];

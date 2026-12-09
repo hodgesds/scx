@@ -268,6 +268,9 @@ pub struct SchedSample {
     #[stat(desc = "This CPU and its online SMT sibling have low fixed pressure")]
     pub soft_steady: u8,
     #[serde(default)]
+    #[stat(desc = "Dominant process TGID on this physical LLC, or zero")]
+    pub soft_owner_tgid: u32,
+    #[serde(default)]
     #[stat(desc = "Cross-process IPC backoff is active")]
     pub soft_ipc: u8,
     #[serde(default)]
@@ -379,7 +382,7 @@ impl SchedSample {
             let word = |mask: &[u64], index: usize| mask.get(index).copied().unwrap_or(0);
             writeln!(
                 w,
-                "  soft: node={} home={:x}:{:016x} pref={:x}:{:016x} irq={}% ksoft={}% sibirq={}% steady={} ipc={} active={} pick={} dispatch={} redirects={} requeues={}",
+                "  soft: node={} home={:x}:{:016x} pref={:x}:{:016x} irq={}% ksoft={}% sibirq={}% steady={} owner={} ipc={} active={} pick={} dispatch={} redirects={} requeues={}",
                 self.home_numa_id,
                 word(&self.home_llcs, 1),
                 word(&self.home_llcs, 0),
@@ -389,6 +392,7 @@ impl SchedSample {
                 self.ksoftirqd_util * 100 / 1024,
                 self.sibling_irq_pressure * 100 / 1024,
                 self.soft_steady != 0,
+                self.soft_owner_tgid,
                 self.soft_ipc != 0,
                 self.soft_home_active != 0,
                 self.pick_reason,
@@ -419,6 +423,7 @@ mod tests {
             "pick_reason",
             "dispatch_reason",
             "soft_steady",
+            "soft_owner_tgid",
             "soft_ipc",
             "soft_home_active",
             "irq_dsq_redirects",
