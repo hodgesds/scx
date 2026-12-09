@@ -68,14 +68,29 @@ execution. Exec and later migrations retain the node.
 The mode requires the kernel's BPF local IRQ save/restore kfuncs to synchronize
 group membership between scheduler callbacks and userspace commands.
 
-Once a second, measured CPU runtime sizes each home to a set of whole LLCs on
-its home node, using the capacity left after smoothed IRQ, steal, RT/DL, and
-ksoftirqd time on online CPUs. ksoftirqd runtime counts as fixed CPU pressure,
-not process-home demand. Prefer LLCs with steady cores. Size them by their
-steady capacity, retaining interrupted cores as fallback. Keep an existing
-LLC while its planned load can serve the group's demand. Otherwise place
-homes by relative load. Homes can overlap under saturation. `--virt-llc` can
-give finer homes on machines with large LLCs.
+Once a second, measured runtime in each virtual LLC sizes the process's
+preferred capacity. `--soft-affinity-util-pct=60` leaves headroom by default;
+100 sizes capacity to measured demand. IRQ, steal, RT/DL, and ksoftirqd time
+reduce available capacity. ksoftirqd counts as fixed CPU pressure rather
+than process demand. Clean capacity is preferred, with interrupted cores
+retained as fallback.
+
+Sleeping and newly sampled groups retain a home hint without claiming
+capacity. This avoids moving processes before their demand is measured.
+
+Virtual LLCs retain their physical LLC identity. A process first expands
+within its physical cache, while other processes prefer unclaimed caches
+and capacity. Measured ownership supplements those planned claims: a
+physical LLC gets an advisory owner when process runtime uses at least 25%
+of available CPU capacity and one TGID accounts for at least 60% of that
+runtime. All virtual domains sharing that L3 see the same owner. Other
+processes prefer available capacity elsewhere before sharing its cache.
+
+The preferred NUMA node remains a locality hint. A home can borrow another
+node's capacity when local capacity is claimed or insufficient. An existing
+remote home is retained while it has headroom, instead of returning on every
+wakeup. Ownership and homes are preferences, so shared capacity remains
+usable when alternatives are busy or excluded by CPU affinity.
 
 Within a process home, each task selects an initial LLC using a hash of its
 kernel task address. The seed is assigned once and does not depend on TID.
@@ -117,7 +132,9 @@ smoothed IRQ/steal and ksoftirqd pressure, with hysteresis around 12.5%:
 leave the steady tier above 15.625%, and return below 9.375%. Warm-CPU
 placement cannot bypass this preference. This is advisory; interrupted
 cores remain usable when cleaner home cores are busy or excluded by affinity.
-Before that fallback, try an idle steady CPU elsewhere on the same NUMA node.
+Before that fallback, try unowned or self-owned steady capacity on the
+preferred node and then other nodes. Fully idle cores are tried before
+idle SMT threads. Another process's owned cache remains a later fallback.
 Wakeups and non-wakeup enqueues escaping an IRQ-heavy core can extend
 overflow with a claimed steady CPU when compaction hides the node's remaining
 clean capacity, unless `--no-ovrflw-extend` is set. IPC backoff keeps this IRQ
@@ -125,8 +142,9 @@ preference, using the previous CPU's node while ordinary LAVD handles IPC
 locality.
 
 Queue consumption, including stealing, redirects movable work from an
-interrupted core to a claimed clean idle CPU on the same node. Inspect at most
-eight queued tasks per consume attempt, then use normal local consumption.
+interrupted core or another process's owned cache to a claimed clean idle
+CPU. Inspect at most eight queued tasks per consume attempt, then use
+normal local consumption.
 Previous-task slice refills probe for clean idle capacity without claiming it.
 When a probe succeeds, return the still-runnable task through the normal
 enqueue picker instead of refilling its slice. Pinned, migration-disabled,
@@ -134,15 +152,16 @@ kernel, and lock-holding tasks retain local progress. Busy or affinity-excluded
 clean CPUs, saturation, and failed transfers use normal consumption or refill.
 A busy home or an affinity mask that excludes it falls through to LAVD's
 normal CPU selection and balancing, anchored to a home CPU when one is
-eligible. A busy home can therefore stay on its LLC until LAVD's overload
-balancing justifies spilling. CPU affinity is never changed, and migration
-never changes the home node. Pinned and migration-disabled tasks keep their
+eligible. Returning to a home skips domains marked overloaded by the load
+balancer. CPU affinity is never changed, and migration retains the original
+NUMA hint. Pinned and migration-disabled tasks keep their
 normal placement. Scheduler task dumps report the home node, home and
 preferred LLC masks, packed scores, and changes in wake partners.
 
 Scheduling samples also report the source DSQ, home and preferred LLC masks,
 fixed CPU pressure, ksoftirqd utilization, online SMT sibling pressure, and
-whether IPC or saturation bypasses homes. CPU selection and dispatch/refill
+whether IPC or saturation bypasses homes, and the physical LLC's owner TGID.
+CPU selection and dispatch/refill
 reasons distinguish home, same-node, and overflow choices from affinity,
 busy-capacity, pinning, lock, and saturation fallbacks. Per-CPU counters count
 successful queued-task redirects and declined slice refills. These snapshots
@@ -152,7 +171,7 @@ slice refill without queue consumption. Pressure values in JSON use 1024 for
 
 When average wall-clock utilization across online CPUs reaches 95%, LAVD
 bypasses home selection and its force-stealing locality restriction. Normal
-LAVD placement and balancing take over, retaining same-node IRQ avoidance,
+LAVD placement and balancing take over, retaining IRQ avoidance,
 until utilization falls below that threshold. The signal is smoothed by the
 10 ms statistics updates, so filling a compacted active CPU set alone does
 not disable homes. Runtime accounting and home resizing continue during

@@ -17,12 +17,15 @@ use crate::bpf_skel::types::cpu_ctx;
 use crate::cpu_order::CpuOrder;
 
 type LlcMask = [u64; LAVD_SOFT_LLC_WORDS as usize];
+type LlcRuntime = [u64; LAVD_CPDOM_MAX_NR as usize];
+type PhysicalLlc = (u32, usize);
 const CPU_SCALE: u64 = LAVD_SOFT_CPU_SCALE as u64;
 
 #[derive(Clone, Debug)]
 struct Llc {
     id: usize,
     node: u32,
+    physical: usize,
     cpus: u64,
     capacity: u64,
     steady_capacity: u64,
@@ -45,6 +48,47 @@ struct Group {
     id: u64,
     delta: u64,
     home: LlcMask,
+    runtime_by_llc: LlcRuntime,
+}
+
+/// A cache owner needs both substantial activity and a majority of its runtime.
+fn physical_owners(groups: &[Group], llcs: &[Llc], interval_ns: u64) -> BTreeMap<PhysicalLlc, u32> {
+    let mut capacity = BTreeMap::<PhysicalLlc, u128>::new();
+    let mut runtime = BTreeMap::<PhysicalLlc, BTreeMap<u32, u128>>::new();
+    for llc in llcs {
+        let key = (llc.node, llc.physical);
+        *capacity.entry(key).or_default() += u128::from(llc.preferred_capacity());
+        for group in groups {
+            if group.runtime_by_llc[llc.id] == 0 {
+                continue;
+            }
+            *runtime
+                .entry(key)
+                .or_default()
+                .entry(group.tgid)
+                .or_default() += u128::from(group.runtime_by_llc[llc.id]);
+        }
+    }
+    let mut owners = BTreeMap::new();
+    for (key, processes) in runtime {
+        let total: u128 = processes.values().sum();
+        let Some((&tgid, &largest)) = processes
+            .iter()
+            .max_by_key(|&(pid, time)| (*time, std::cmp::Reverse(*pid)))
+        else {
+            continue;
+        };
+        // At least 25% of available capacity and 60% of observed process time.
+        if total > 0
+            && capacity[&key] > 0
+            && total * u128::from(CPU_SCALE) * 100
+                >= capacity[&key] * u128::from(interval_ns.max(1)) * 25
+            && largest * 100 >= total * 60
+        {
+            owners.insert(key, tgid);
+        }
+    }
+    owners
 }
 
 fn contains(mask: &LlcMask, llc: usize) -> bool {
@@ -95,20 +139,37 @@ fn online_llcs(llcs: &[Llc], cpu_ctxs: &[Vec<u8>]) -> Result<Vec<Llc>> {
     Ok(llcs)
 }
 
-/// Keep a home that can serve the group's demand, and allocate whole LLCs on
-/// the fixed NUMA node when it cannot. Account for unequal LLC sizes.
-fn plan_homes(groups: &[Group], llcs: &[Llc], interval_ns: u64) -> Vec<(u64, LlcMask)> {
+/// Allocate virtual domains with headroom, accounting for their shared L3.
+fn plan_homes(
+    groups: &[Group],
+    llcs: &[Llc],
+    interval_ns: u64,
+    target_util: u64,
+) -> Vec<(u64, LlcMask)> {
     let interval_ns = interval_ns.max(1);
+    let owners = physical_owners(groups, llcs, interval_ns);
     let mut groups: Vec<_> = groups.iter().collect();
     groups.sort_by_key(|group| (std::cmp::Reverse(group.delta), group.tgid, group.node));
     let mut load = vec![0u128; llcs.len()];
+    let mut claimed = BTreeMap::<PhysicalLlc, u32>::new();
     let mut homes = Vec::with_capacity(groups.len());
 
     for group in groups {
+        // Sleeping and newly sampled groups retain a hint without claiming capacity.
+        if group.delta == 0
+            && let Some(llc) = llcs
+                .iter()
+                .find(|llc| llc.cpus > 0 && contains(&group.home, llc.id))
+        {
+            let mut home = [0; LAVD_SOFT_LLC_WORDS as usize];
+            home[llc.id / 64] |= 1 << (llc.id % 64);
+            homes.push((group.id, home));
+            continue;
+        }
         let mut candidates: Vec<_> = llcs
             .iter()
             .enumerate()
-            .filter(|(_, llc)| llc.node == group.node && llc.cpus > 0)
+            .filter(|(_, llc)| llc.cpus > 0)
             .map(|(i, _)| i)
             .collect();
         let capacity: u64 = candidates
@@ -118,46 +179,75 @@ fn plan_homes(groups: &[Group], llcs: &[Llc], interval_ns: u64) -> Vec<(u64, Llc
         if capacity == 0 {
             continue;
         }
-        let want = group
-            .delta
-            .div_ceil(interval_ns)
-            .saturating_mul(CPU_SCALE)
-            .clamp(CPU_SCALE.min(capacity), capacity);
-        // Use fractional CPU demand for placement, including sleeping groups.
-        let demand =
-            (u128::from(group.delta) * u128::from(CPU_SCALE) / u128::from(interval_ns)).max(1);
-        let fits_home = |i: usize| {
-            contains(&group.home, llcs[i].id)
-                && load[i] + demand <= u128::from(llcs[i].preferred_capacity())
-        };
-        candidates.sort_by(|&i, &j| {
-            (llcs[j].steady_capacity > 0)
-                .cmp(&(llcs[i].steady_capacity > 0))
-                .then_with(|| fits_home(j).cmp(&fits_home(i)))
-                .then_with(|| {
-                    (load[i] * u128::from(llcs[j].preferred_capacity()))
-                        .cmp(&(load[j] * u128::from(llcs[i].preferred_capacity())))
-                })
-                .then_with(|| {
-                    contains(&group.home, llcs[j].id).cmp(&contains(&group.home, llcs[i].id))
-                })
-                .then(llcs[i].id.cmp(&llcs[j].id))
-        });
+        let reservation = (u128::from(group.delta) * u128::from(CPU_SCALE) * 100
+            / (u128::from(interval_ns) * u128::from(target_util.clamp(1, 100))))
+        .max(1);
+        let want = reservation
+            .div_ceil(u128::from(CPU_SCALE))
+            .saturating_mul(u128::from(CPU_SCALE))
+            .clamp(u128::from(CPU_SCALE.min(capacity)), u128::from(capacity));
 
         let mut home = [0; LAVD_SOFT_LLC_WORDS as usize];
-        let mut home_capacity = 0;
+        let mut home_capacity = 0u128;
         let mut chosen = Vec::new();
-        for i in candidates {
+        while !candidates.is_empty() && home_capacity < want {
+            let rank = |i: usize| {
+                let llc = &llcs[i];
+                let key = (llc.node, llc.physical);
+                let local = llc.node == group.node;
+                let foreign_owner = owners.get(&key).is_some_and(|owner| *owner != group.tgid);
+                let foreign_claim = claimed.get(&key).is_some_and(|owner| *owner != group.tgid);
+                let remaining = (want - home_capacity).min(u128::from(llc.preferred_capacity()));
+                let fits = load[i] + remaining <= u128::from(llc.preferred_capacity());
+                let warm = contains(&group.home, llc.id)
+                    || chosen.iter().any(|&j: &usize| {
+                        llcs[j].node == llc.node && llcs[j].physical == llc.physical
+                    });
+                let tier = if !fits {
+                    7 + u8::from(!local)
+                } else if !foreign_owner && !foreign_claim {
+                    if warm {
+                        0
+                    } else if local {
+                        1
+                    } else {
+                        2
+                    }
+                } else if !foreign_owner {
+                    3 + u8::from(!local)
+                } else {
+                    5 + u8::from(!local)
+                };
+                (llc.steady_capacity == 0, tier)
+            };
+            candidates.sort_by(|&i, &j| {
+                rank(i)
+                    .cmp(&rank(j))
+                    .then_with(|| {
+                        (load[i] * u128::from(llcs[j].preferred_capacity()))
+                            .cmp(&(load[j] * u128::from(llcs[i].preferred_capacity())))
+                    })
+                    .then_with(|| {
+                        contains(&group.home, llcs[j].id).cmp(&contains(&group.home, llcs[i].id))
+                    })
+                    .then(llcs[i].id.cmp(&llcs[j].id))
+            });
+            let i = candidates.remove(0);
             home[llcs[i].id / 64] |= 1 << (llcs[i].id % 64);
-            home_capacity += llcs[i].preferred_capacity();
+            home_capacity += u128::from(llcs[i].preferred_capacity());
             chosen.push(i);
-            if home_capacity >= want {
-                break;
-            }
         }
         for i in chosen {
-            load[i] +=
-                demand * u128::from(llcs[i].preferred_capacity()) / u128::from(home_capacity);
+            load[i] += reservation * u128::from(llcs[i].preferred_capacity()) / home_capacity;
+            let key = (llcs[i].node, llcs[i].physical);
+            claimed
+                .entry(key)
+                .and_modify(|owner| {
+                    if *owner != group.tgid {
+                        *owner = 0;
+                    }
+                })
+                .or_insert(group.tgid);
         }
         homes.push((group.id, home));
     }
@@ -167,11 +257,13 @@ fn plan_homes(groups: &[Group], llcs: &[Llc], interval_ns: u64) -> Vec<(u64, Llc
 pub struct SoftAffinity {
     llcs: Vec<Llc>,
     previous: HashMap<u64, u64>,
+    previous_llcs: HashMap<u64, LlcRuntime>,
+    target_util: u64,
     last_resize: Instant,
 }
 
 impl SoftAffinity {
-    pub fn new(order: &CpuOrder) -> Result<Self> {
+    pub fn new(order: &CpuOrder, target_util: u64) -> Result<Self> {
         anyhow::ensure!(
             order.nr_llcs <= LAVD_CPDOM_MAX_NR as usize
                 && order.nr_cpdoms <= LAVD_CPDOM_MAX_NR as usize,
@@ -189,12 +281,15 @@ impl SoftAffinity {
             let llc = llcs.entry(cpu.llc_adx).or_insert(Llc {
                 id: cpu.llc_adx,
                 node: cpu.numa_adx as u32,
+                physical: cpu.llc_kernel_id,
                 cpus: 0,
                 capacity: 0,
                 steady_capacity: 0,
             });
             anyhow::ensure!(
-                llc.id < LAVD_CPDOM_MAX_NR as usize && llc.node == cpu.numa_adx as u32,
+                llc.id < LAVD_CPDOM_MAX_NR as usize
+                    && llc.node == cpu.numa_adx as u32
+                    && llc.physical == cpu.llc_kernel_id,
                 "Invalid LLC topology for soft partitioning"
             );
             llc.cpus += 1;
@@ -204,6 +299,8 @@ impl SoftAffinity {
         Ok(Self {
             llcs: llcs.into_values().collect(),
             previous: HashMap::new(),
+            previous_llcs: HashMap::new(),
+            target_util,
             last_resize: Instant::now(),
         })
     }
@@ -251,6 +348,7 @@ impl SoftAffinity {
             .collect();
         let mut samples = HashMap::new();
         let mut previous = HashMap::new();
+        let mut previous_llcs = HashMap::new();
         for key in keys {
             let mut cmd = soft_affinity_cmd {
                 key: soft_affinity_key {
@@ -262,6 +360,7 @@ impl SoftAffinity {
                 id: 0,
                 runtime: 0,
                 llcs: [0; LAVD_SOFT_LLC_WORDS as usize],
+                runtime_by_llc: [0; LAVD_CPDOM_MAX_NR as usize],
             };
             if !Self::command(skel, &mut cmd)? {
                 continue;
@@ -271,6 +370,13 @@ impl SoftAffinity {
                 .get(&cmd.id)
                 .map_or(0, |prev| cmd.runtime.wrapping_sub(*prev));
             previous.insert(cmd.id, cmd.runtime);
+            let runtime_by_llc = self
+                .previous_llcs
+                .get(&cmd.id)
+                .map_or([0; LAVD_CPDOM_MAX_NR as usize], |old| {
+                    std::array::from_fn(|i| cmd.runtime_by_llc[i].wrapping_sub(old[i]))
+                });
+            previous_llcs.insert(cmd.id, cmd.runtime_by_llc);
             samples.insert(
                 cmd.id,
                 Group {
@@ -279,11 +385,18 @@ impl SoftAffinity {
                     id: cmd.id,
                     delta,
                     home: cmd.llcs,
+                    runtime_by_llc,
                 },
             );
         }
         let groups: Vec<_> = samples.values().cloned().collect();
-        for (id, home) in plan_homes(&groups, &llcs, elapsed.as_nanos() as u64) {
+        let interval_ns = elapsed.as_nanos() as u64;
+        let owners = physical_owners(&groups, &llcs, interval_ns);
+        for llc in &llcs {
+            skel.maps.bss_data.as_mut().unwrap().soft_llc_owner[llc.id] =
+                owners.get(&(llc.node, llc.physical)).copied().unwrap_or(0);
+        }
+        for (id, home) in plan_homes(&groups, &llcs, interval_ns, self.target_util) {
             let group = &samples[&id];
             if home == group.home {
                 continue;
@@ -298,10 +411,12 @@ impl SoftAffinity {
                 id,
                 runtime: 0,
                 llcs: home,
+                runtime_by_llc: [0; LAVD_CPDOM_MAX_NR as usize],
             };
             Self::command(skel, &mut cmd)?;
         }
         self.previous = previous;
+        self.previous_llcs = previous_llcs;
         self.last_resize = now;
         Ok(())
     }
@@ -313,6 +428,10 @@ mod tests {
 
     const SECOND: u64 = 1_000_000_000;
 
+    fn plan_homes(groups: &[Group], llcs: &[Llc], interval_ns: u64) -> Vec<(u64, LlcMask)> {
+        super::plan_homes(groups, llcs, interval_ns, 100)
+    }
+
     fn group(id: u64, node: u32, cpus: u64, home: LlcMask) -> Group {
         Group {
             tgid: id as u32,
@@ -320,6 +439,7 @@ mod tests {
             id,
             delta: cpus * SECOND,
             home,
+            runtime_by_llc: [0; LAVD_CPDOM_MAX_NR as usize],
         }
     }
 
@@ -327,6 +447,7 @@ mod tests {
         Llc {
             id,
             node,
+            physical: id,
             cpus,
             capacity: cpus * CPU_SCALE,
             steady_capacity: cpus * CPU_SCALE,
@@ -344,7 +465,116 @@ mod tests {
     }
 
     #[test]
-    fn irq_heavy_homes_move_to_clean_llcs_without_crossing_nodes() {
+    fn virtual_domains_sharing_l3_do_not_count_as_separate_free_caches() {
+        let mut llcs = [llc(0, 0, 4), llc(1, 0, 4), llc(2, 0, 4)];
+        llcs[0].physical = 7;
+        llcs[1].physical = 7;
+        llcs[2].physical = 9;
+        let groups = [group(1, 0, 2, [1, 0]), group(2, 0, 1, [1, 0])];
+        assert_eq!(
+            plan_homes(&groups, &llcs, SECOND),
+            vec![(1, [1, 0]), (2, [4, 0])]
+        );
+    }
+
+    #[test]
+    fn a_process_expands_within_its_physical_cache_before_claiming_another() {
+        let mut llcs = [llc(0, 0, 4), llc(1, 0, 4), llc(2, 0, 4)];
+        llcs[0].physical = 7;
+        llcs[1].physical = 7;
+        llcs[2].physical = 9;
+        let groups = [group(1, 0, 5, [1, 0]), group(2, 0, 1, [1, 0])];
+        assert_eq!(
+            plan_homes(&groups, &llcs, SECOND),
+            vec![(1, [3, 0]), (2, [4, 0])]
+        );
+    }
+
+    #[test]
+    fn headroom_grows_a_home_before_its_current_capacity_is_full() {
+        let llcs = [llc(0, 0, 4), llc(1, 0, 4)];
+        let groups = [group(1, 0, 3, [1, 0])];
+        assert_eq!(
+            super::plan_homes(&groups, &llcs, SECOND, 60),
+            vec![(1, [3, 0])]
+        );
+        assert_eq!(
+            super::plan_homes(&groups, &llcs, SECOND, 100),
+            vec![(1, [1, 0])]
+        );
+    }
+
+    #[test]
+    fn physical_ownership_uses_measured_runtime_across_virtual_domains() {
+        let mut llcs = [llc(0, 0, 4), llc(1, 0, 4), llc(2, 1, 4)];
+        for llc in &mut llcs {
+            llc.physical = 7;
+        }
+        let mut groups = [group(1, 0, 3, [1, 0]), group(2, 1, 4, [4, 0])];
+        groups[0].runtime_by_llc[0] = SECOND;
+        groups[0].runtime_by_llc[1] = SECOND * 2;
+        groups[1].runtime_by_llc[1] = SECOND;
+        groups[1].runtime_by_llc[2] = SECOND * 4;
+        assert_eq!(
+            physical_owners(&groups, &llcs, SECOND),
+            BTreeMap::from([((0, 7), 1), ((1, 7), 2)])
+        );
+    }
+
+    #[test]
+    fn quiet_and_shared_caches_have_no_dominant_owner() {
+        let llcs = [llc(0, 0, 4)];
+        let mut groups = [group(1, 0, 1, [1, 0]), group(2, 0, 1, [1, 0])];
+        groups[0].runtime_by_llc[0] = SECOND / 10;
+        assert!(physical_owners(&groups, &llcs, SECOND).is_empty());
+        groups[0].runtime_by_llc[0] = SECOND * 2;
+        groups[1].runtime_by_llc[0] = SECOND * 2;
+        assert!(physical_owners(&groups, &llcs, SECOND).is_empty());
+    }
+
+    #[test]
+    fn a_foreign_cache_owner_is_avoided_when_other_capacity_is_free() {
+        let llcs = [llc(0, 0, 4), llc(1, 0, 4)];
+        let mut groups = [group(1, 0, 1, [1, 0]), group(2, 0, 0, [1, 0])];
+        groups[0].runtime_by_llc[0] = SECOND * 3;
+        groups[1].delta = SECOND / 10;
+        assert_eq!(
+            plan_homes(&groups, &llcs, SECOND),
+            vec![(1, [1, 0]), (2, [2, 0])]
+        );
+    }
+
+    #[test]
+    fn remote_free_capacity_is_preferred_to_sharing_a_claimed_local_cache() {
+        let llcs = [llc(0, 0, 4), llc(1, 1, 4)];
+        let groups = [group(1, 0, 2, [1, 0]), group(2, 0, 1, [1, 0])];
+        assert_eq!(
+            plan_homes(&groups, &llcs, SECOND),
+            vec![(1, [1, 0]), (2, [2, 0])]
+        );
+    }
+
+    #[test]
+    fn an_existing_remote_home_is_retained_while_it_has_headroom() {
+        let llcs = [llc(0, 0, 4), llc(1, 1, 4)];
+        assert_eq!(
+            plan_homes(&[group(1, 0, 1, [2, 0])], &llcs, SECOND),
+            vec![(1, [2, 0])]
+        );
+    }
+
+    #[test]
+    fn inactive_groups_do_not_claim_caches_or_move_during_the_first_sample() {
+        let llcs = [llc(0, 0, 4), llc(1, 1, 4)];
+        let groups = [group(1, 0, 0, [1, 0]), group(2, 0, 0, [1, 0])];
+        assert_eq!(
+            plan_homes(&groups, &llcs, SECOND),
+            vec![(1, [1, 0]), (2, [1, 0])]
+        );
+    }
+
+    #[test]
+    fn irq_heavy_homes_prefer_clean_capacity_and_can_borrow_remotely() {
         let llcs = [llc(0, 0, 4), llc(65, 0, 4), llc(3, 1, 32)];
         let mut cpus = vec![cpu(0, true, 600, false); 4];
         cpus.extend(vec![cpu(65, true, 0, true); 4]);
@@ -364,7 +594,7 @@ mod tests {
             vec![(1, [0, 2])]
         );
 
-        // If the clean LLC goes offline, the remaining online LLC is usable.
+        // If local clean capacity goes offline, borrow another node's clean LLC.
         for value in &mut cpus[4..8] {
             *value = cpu(65, false, 0, true);
         }
@@ -373,7 +603,7 @@ mod tests {
         }
         assert_eq!(
             plan_homes(&groups, &online_llcs(&llcs, &cpus).unwrap(), SECOND),
-            vec![(1, [1, 0])]
+            vec![(1, [8, 0])]
         );
     }
 
@@ -401,17 +631,17 @@ mod tests {
         let groups = [group(1, 0, 100, [1, 0])];
         assert_eq!(
             plan_homes(&groups, &online_llcs(&llcs, &cpus).unwrap(), SECOND),
-            vec![(1, [1, 2])]
+            vec![(1, [9, 2])]
         );
     }
 
     #[test]
-    fn homes_stay_on_origin_node_even_when_it_is_overloaded() {
+    fn overloaded_homes_can_use_another_nodes_capacity() {
         let llcs = [llc(1, 2, 4), llc(65, 2, 4), llc(3, 7, 32)];
         let groups = [group(1, 2, 100, [0, 0]), group(2, 7, 1, [0, 0])];
         assert_eq!(
             plan_homes(&groups, &llcs, SECOND),
-            vec![(1, [2, 2]), (2, [8, 0])]
+            vec![(1, [10, 2]), (2, [8, 0])]
         );
     }
 
@@ -435,11 +665,11 @@ mod tests {
             vec![(2, [128, 0]), (1, [1, 0])]
         );
 
-        // An overloaded node cannot grow into this process's other home.
+        // An overloaded home may borrow from this process's other node.
         groups[0].delta = 100 * SECOND;
         assert_eq!(
             plan_homes(&groups, &llcs, SECOND),
-            vec![(1, [1, 2]), (2, [128, 0])]
+            vec![(1, [137, 2]), (2, [128, 0])]
         );
     }
 
@@ -461,12 +691,12 @@ mod tests {
     }
 
     #[test]
-    fn an_idle_neighbor_does_not_move_a_home_with_spare_capacity() {
+    fn unclaimed_capacity_is_preferred_to_sharing_an_existing_home() {
         let llcs = [llc(0, 0, 4), llc(1, 0, 4)];
         let groups = [group(1, 0, 2, [2, 0]), group(2, 0, 1, [2, 0])];
         assert_eq!(
             plan_homes(&groups, &llcs, SECOND),
-            vec![(1, [2, 0]), (2, [2, 0])]
+            vec![(1, [2, 0]), (2, [1, 0])]
         );
     }
 
@@ -481,14 +711,14 @@ mod tests {
     }
 
     #[test]
-    fn fractional_demand_keeps_a_home_despite_rounded_cpu_requests() {
+    fn fractional_demand_does_not_claim_a_full_cpu_but_prefers_free_capacity() {
         let llcs = [llc(0, 0, 4), llc(1, 0, 4)];
         let mut groups = [group(1, 0, 0, [1, 0]), group(2, 0, 0, [1, 0])];
         groups[0].delta = SECOND * 38 / 10;
         groups[1].delta = SECOND / 10;
         assert_eq!(
             plan_homes(&groups, &llcs, SECOND),
-            vec![(1, [1, 0]), (2, [1, 0])]
+            vec![(1, [1, 0]), (2, [2, 0])]
         );
     }
 
@@ -530,12 +760,16 @@ mod tests {
     }
 
     #[test]
-    fn cpu_less_nodes_have_no_home() {
-        assert!(plan_homes(&[group(1, 7, 1, [0, 0])], &[llc(1, 2, 4)], 0).is_empty());
+    fn cpu_less_home_nodes_can_borrow_other_online_capacity() {
+        assert_eq!(
+            plan_homes(&[group(1, 7, 1, [0, 0])], &[llc(1, 2, 4)], SECOND),
+            vec![(1, [2, 0])]
+        );
+        assert!(plan_homes(&[group(1, 7, 1, [0, 0])], &[], SECOND).is_empty());
     }
 
     #[test]
-    fn homes_follow_online_capacity_without_crossing_nodes() {
+    fn homes_follow_online_capacity_and_borrow_when_the_home_node_is_offline() {
         let llcs = [llc(1, 2, 4), llc(3, 7, 4), llc(65, 2, 4)];
         let mut cpus = vec![cpu(1, true, 0, true); 4];
         cpus.extend(vec![cpu(65, true, 0, true); 4]);
@@ -555,11 +789,14 @@ mod tests {
             vec![(1, [2, 2])]
         );
 
-        // A CPU-less home node cannot borrow another node's capacity.
+        // A CPU-less home node borrows another node's capacity.
         for value in &mut cpus[..8] {
             value[offset_of!(cpu_ctx, is_online)] = 0;
         }
-        assert!(plan_homes(&groups, &online_llcs(&llcs, &cpus).unwrap(), SECOND).is_empty());
+        assert_eq!(
+            plan_homes(&groups, &online_llcs(&llcs, &cpus).unwrap(), SECOND),
+            vec![(1, [8, 0])]
+        );
 
         // CPUs returning to the known topology can grow the home again.
         for value in &mut cpus[..8] {

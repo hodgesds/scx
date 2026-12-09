@@ -1068,13 +1068,14 @@ static __always_inline bool soft_affinity_ipc_active(task_ctx *taskc)
 
 int soft_affinity_init(void);
 extern struct bpf_cpumask __kptr *soft_affinity_cpumask;
+extern u32 soft_llc_owner[LAVD_CPDOM_MAX_NR];
 void soft_affinity_update_cpu(struct cpu_ctx *cpuc);
 bool soft_affinity_cpu_steady(s32 cpu);
 bool soft_affinity_allow_pick(struct pick_ctx *ctx);
 void soft_affinity_init_task(struct task_struct *p, task_ctx __arg_arena *taskc);
 void soft_affinity_running(struct task_struct *p, task_ctx __arg_arena *taskc,
 			   struct cpu_ctx *cpuc);
-void soft_affinity_account(task_ctx __arg_arena *taskc, u64 runtime);
+void soft_affinity_account(task_ctx __arg_arena *taskc, u64 runtime, u8 llc);
 void soft_affinity_learn(task_ctx __arg_arena *taskc, struct cpu_ctx *cpuc);
 void soft_affinity_wake(struct task_struct *p, task_ctx __arg_arena *wakee,
 		       struct task_struct *waker);

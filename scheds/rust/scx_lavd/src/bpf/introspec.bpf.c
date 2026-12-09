@@ -105,6 +105,9 @@ int submit_task_ctx(struct task_struct *p, task_ctx __arg_arena *taskc, u32 cpu_
 			m->taskc_x.sibling_irq_pressure = READ_ONCE(sibling->soft_irq_pressure);
 	}
 	m->taskc_x.soft_steady = READ_ONCE(cpuc->soft_affinity_steady);
+	u32 *owner = MEMBER_VPTR(soft_llc_owner, [cpuc->llc_id]);
+
+	m->taskc_x.soft_owner_tgid = owner ? READ_ONCE(*owner) : 0;
 	m->taskc_x.irq_dsq_redirects = cpuc->soft_dsq_redirects;
 	m->taskc_x.irq_refill_requeues = cpuc->soft_refill_requeues;
 	soft_affinity_sample(taskc, &m->taskc_x);

@@ -281,6 +281,11 @@ struct Opts {
     #[clap(long, default_value = "0", value_parser = clap::value_parser!(u8).range(0..=4))]
     soft_affinity_slots: u8,
 
+    /// Target utilization of preferred soft-partitioning CPU capacity (1-100).
+    /// Lower values leave more headroom for wakeups and shared-cache pressure.
+    #[clap(long, default_value = "60", value_parser = clap::value_parser!(u8).range(1..=100))]
+    soft_affinity_util_pct: u8,
+
     /// Enable CPU bandwidth control using cpu.max in cgroup v2.
     /// This is a highly experimental feature.
     #[clap(long = "enable-cpu-bw", action = clap::ArgAction::SetTrue)]
@@ -604,7 +609,7 @@ impl<'a> Scheduler<'a> {
         let order = CpuOrder::new(opts.topology.as_ref(), opts.no_use_em).unwrap();
         let soft_affinity = opts
             .soft_partitioning
-            .then(|| soft_affinity::SoftAffinity::new(&order))
+            .then(|| soft_affinity::SoftAffinity::new(&order, opts.soft_affinity_util_pct.into()))
             .transpose()?;
         Self::init_cpus(&mut skel, &order);
         Self::init_cpdoms(&mut skel, &order);
@@ -974,6 +979,7 @@ impl<'a> Scheduler<'a> {
             soft_ipc: tx.soft_ipc,
             soft_home_active: tx.soft_home_active,
             irq_dsq_redirects: tx.irq_dsq_redirects,
+            soft_owner_tgid: tx.soft_owner_tgid,
             irq_refill_requeues: tx.irq_refill_requeues,
         }) {
             Ok(()) | Err(TrySendError::Full(_)) => 0,
