@@ -22,6 +22,19 @@ interactivity and reduce stuttering while playing games on Linux. Hence, this
 scheduler's typical use case involves highly interactive applications, such as
 gaming, which requires high throughput and low tail latencies.
 
+## Per-CPU kernel work
+
+`--percpu-kthread-preempt` queues permanently pinned kernel threads, such
+as `ksoftirqd/N`, locally on wakeup and requests preemption of ordinary
+SCX work. It is disabled by default and can be combined with
+`--soft-partitioning`. After the first dispatch, subsequent enqueues use
+normal deadline ordering. `--no-preemption` suppresses the preemption
+request.
+
+CPU bandwidth limits apply before local insertion. RT/DL retains its
+higher class priority, and a local-queue reenqueue preserves the remaining
+slice. Syscall execution follows the userspace task's normal policy.
+
 ## Production Ready?
 
 Yes, `scx_lavd` should be performant across various CPU architectures. It creates
