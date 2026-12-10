@@ -811,6 +811,10 @@ mod tests {
 
     #[test]
     fn packed_task_history_policy() {
+        // The C model lives beside Cargo.toml; builds without Cargo skip it.
+        let Some(manifest_dir) = option_env!("CARGO_MANIFEST_DIR") else {
+            return;
+        };
         struct TestDir(std::path::PathBuf);
         impl Drop for TestDir {
             fn drop(&mut self) {
@@ -830,10 +834,7 @@ mod tests {
         let compiler = std::env::var("BPF_CLANG").unwrap_or_else(|_| "clang".into());
         let result = std::process::Command::new(compiler)
             .args(["-std=gnu11", "-O2", "-Wall", "-Wextra", "-Werror"])
-            .arg(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/tests/soft_affinity.c"
-            ))
+            .arg(format!("{manifest_dir}/tests/soft_affinity.c"))
             .arg("-o")
             .arg(&binary)
             .output()
