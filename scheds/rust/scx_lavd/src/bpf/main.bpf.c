@@ -2533,8 +2533,8 @@ s32 BPF_STRUCT_OPS_SLEEPABLE(lavd_init_task, struct task_struct *p,
 	taskc->last_stopping_clk = scx_bpf_now();
 	taskc->home_numa_id = -1;
 	taskc->home_llc_id = 0;
-	taskc->soft_group = NULL;
-	taskc->soft_group_spare = NULL;
+	WRITE_ONCE(taskc->soft_group, NULL);
+	WRITE_ONCE(taskc->soft_group_spare, NULL);
 	taskc->soft_ipc_until = 0;
 	taskc->soft_source_dsq = U64_MAX;
 	taskc->soft_pick_reason = LAVD_SOFT_NONE;
