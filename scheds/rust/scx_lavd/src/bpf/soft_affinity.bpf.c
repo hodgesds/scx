@@ -273,24 +273,28 @@ __hidden void soft_affinity_init_task(struct task_struct *p,
 	s32 node;
 	s32 llc;
 
-	/* Reset inherited history and retain only a hash of this task's address. */
-	history->scored = 0;
-	history->preferred_llcs[0] = 0;
-	history->preferred_llcs[1] = 0;
-	history->pending_runtime = 0;
+	/*
+	 * Reset inherited history and retain only a hash of this task's address.
+	 * Adjacent zero stores to arena memory merge into a memset that skips
+	 * the address space cast, so keep them as separate volatile stores.
+	 */
+	WRITE_ONCE(history->scored, 0);
+	WRITE_ONCE(history->preferred_llcs[0], 0);
+	WRITE_ONCE(history->preferred_llcs[1], 0);
+	WRITE_ONCE(history->pending_runtime, 0);
 	/* A probe read converts the pointer to a scalar the verifier can hash. */
 	history->seed = bpf_probe_read_kernel(&address, sizeof(address), &identity) ?
 			bpf_get_prandom_u32() : soft_llc_hash(address);
 	history->epoch = bpf_ktime_get_ns() / LAVD_SOFT_EPOCH_NS;
-	history->lock = 0;
-	history->runtime_remainder = 0;
-	history->last_waker = 0;
-	history->last_wakee = 0;
-	history->waker_changes = 0;
-	history->wakee_changes = 0;
+	WRITE_ONCE(history->lock, 0);
+	WRITE_ONCE(history->runtime_remainder, 0);
+	WRITE_ONCE(history->last_waker, 0);
+	WRITE_ONCE(history->last_wakee, 0);
+	WRITE_ONCE(history->waker_changes, 0);
+	WRITE_ONCE(history->wakee_changes, 0);
 	history->slots = slots;
 	history->preferred = LAVD_SOFT_LLC_UNSET;
-	history->preferred_score = 0;
+	WRITE_ONCE(history->preferred_score, 0);
 
 	/* Allocation failure leaves the initial LLC home usable without autosizing. */
 	taskc->soft_group_spare = scx_alloc(&group_allocator);
@@ -342,11 +346,15 @@ __hidden void soft_affinity_running(struct task_struct *p,
 		guard(scx_spin_lock_irqsave)(&group_lock);
 		group = lookup_group(&key);
 		if (!group && new) {
-			__builtin_memset(new->runtime_by_llc, 0,
-					 sizeof(new->runtime_by_llc));
-			new->llcs[0] = new->llcs[1] = 0;
-			new->refs = 0;
-			new->seq = 0;
+			u32 i;
+
+			/* A memset of arena memory skips the address space cast. */
+			for (i = 0; i < LAVD_CPDOM_MAX_NR; i++)
+				WRITE_ONCE(new->runtime_by_llc[i], 0);
+			WRITE_ONCE(new->llcs[0], 0);
+			WRITE_ONCE(new->llcs[1], 0);
+			WRITE_ONCE(new->refs, 0);
+			WRITE_ONCE(new->seq, 0);
 			new->key = key;
 			new->initial_llc = taskc->home_llc_id;
 			new->id = ++next_group_id;
