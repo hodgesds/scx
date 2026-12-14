@@ -860,6 +860,10 @@ int update_sys_stat(void)
 	if (nr_cpdoms > 1)
 		plan_x_cpdom_migration();
 
+	/* Soft affinity precomputes its steady tiers from the new plan. */
+	if (enable_soft_partitioning)
+		soft_affinity_refresh_tiers();
+
 	return 0;
 }
 

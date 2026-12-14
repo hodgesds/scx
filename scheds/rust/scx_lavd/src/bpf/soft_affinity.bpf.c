@@ -753,10 +753,11 @@ enum {
 };
 
 /*
- * Classify each domain once into @cpuc's steady tiers. Out of line, to keep
- * the topology branches out of the caller's verifier state.
+ * Classify each domain into @cpuc's steady tiers, when the precomputed inputs
+ * cannot be used. Out of line, to keep the topology branches out of the
+ * caller's verifier state.
  */
-static __noinline void soft_steady_tiers(struct cpu_ctx *cpuc, s32 node,
+static __noinline void soft_steady_tiers_slow(struct cpu_ctx *cpuc, s32 node,
 					 u32 tgid, bool big, bool avoid_owners)
 {
 	struct cpdom_ctx *cpdc;
@@ -791,6 +792,138 @@ static __noinline void soft_steady_tiers(struct cpu_ctx *cpuc, s32 node,
 	}
 }
 
+enum {
+	SOFT_TIER_OWNERS	= 8,	/* cache owners with precomputed domains */
+	SOFT_TIER_NODES		= 16,	/* NUMA nodes with precomputed domains */
+};
+
+/*
+ * Inputs of the steady tiers, rebuilt once per balancing interval so that a
+ * steady search combines domain sets instead of classifying every domain.
+ * Two copies alternate, so readers never see one half built.
+ */
+struct soft_tier_inputs {
+	u64 valid[2];
+	u64 big[2];
+	u64 stealee[2];
+	u64 owned[2];				/* domains whose LLC has an owner */
+	u64 node_doms[SOFT_TIER_NODES][2];
+	u64 owner_doms[SOFT_TIER_OWNERS][2];
+	u32 owner_tgid[SOFT_TIER_OWNERS];
+	u32 nr_owners;				/* above SOFT_TIER_OWNERS on overflow */
+	u32 node_overflow;			/* a domain's node is out of range */
+};
+static struct soft_tier_inputs soft_tier_inputs[2];
+static u32 soft_tier_gen;	/* soft_tier_inputs[gen & 1] is current; 0 until built */
+
+/*
+ * Rebuild the steady tier inputs from the balancer's new plan and the current
+ * cache owners. Stealees a steal clears, and owners userspace changes, show
+ * up at the next interval.
+ */
+__hidden void soft_affinity_refresh_tiers(void)
+{
+	u32 gen = READ_ONCE(soft_tier_gen) + 1;
+	struct soft_tier_inputs *in;
+	struct cpdom_ctx *cpdc;
+	int dom, i;
+
+	if (!gen)
+		gen = 2;
+	in = MEMBER_VPTR(soft_tier_inputs, [gen & 1]);
+	if (!in)
+		return;
+	__builtin_memset(in, 0, sizeof(*in));
+	bpf_for(dom, 0, nr_cpdoms) {
+		u32 owner;
+		u8 node;
+
+		if (dom >= LAVD_CPDOM_MAX_NR)
+			break;
+		cpdc = MEMBER_VPTR(cpdom_ctxs, [dom]);
+		if (!cpdc || !cpdc->is_valid)
+			continue;
+		doms_add(&in->valid[0], &in->valid[1], dom);
+		node = cpdc->numa_id;
+		if (node < SOFT_TIER_NODES)
+			doms_add(&in->node_doms[node][0], &in->node_doms[node][1], dom);
+		else
+			in->node_overflow = 1;
+		if (cpdc->is_big)
+			doms_add(&in->big[0], &in->big[1], dom);
+		if (READ_ONCE(cpdc->is_stealee))
+			doms_add(&in->stealee[0], &in->stealee[1], dom);
+		owner = cache_owner(cpdc->llc_id);
+		if (!owner)
+			continue;
+		doms_add(&in->owned[0], &in->owned[1], dom);
+		for (i = 0; i < SOFT_TIER_OWNERS; i++) {
+			if (i == in->nr_owners) {
+				in->owner_tgid[i] = owner;
+				in->nr_owners++;
+			}
+			if (in->owner_tgid[i] == owner) {
+				doms_add(&in->owner_doms[i][0], &in->owner_doms[i][1], dom);
+				break;
+			}
+		}
+		if (i == SOFT_TIER_OWNERS)
+			in->nr_owners = SOFT_TIER_OWNERS + 1;
+	}
+	WRITE_ONCE(soft_tier_gen, gen);
+}
+
+/*
+ * Fill @cpuc's steady tiers from the precomputed inputs, with the same rules
+ * as soft_steady_tiers_slow(). Returns false if the inputs cannot be used.
+ */
+static __noinline bool soft_steady_tiers_fast(struct cpu_ctx *cpuc, s32 node,
+					      u32 tgid, bool big, bool avoid_owners)
+{
+	u32 gen = READ_ONCE(soft_tier_gen);
+	struct soft_tier_inputs *in;
+	s32 slot = -1;
+	int i;
+
+	if (!gen || node < 0 || node >= SOFT_TIER_NODES)
+		return false;
+	in = MEMBER_VPTR(soft_tier_inputs, [gen & 1]);
+	if (!in || in->node_overflow ||
+	    (avoid_owners && in->nr_owners > SOFT_TIER_OWNERS))
+		return false;
+	if (avoid_owners) {
+		for (i = 0; i < SOFT_TIER_OWNERS; i++) {
+			if (i < in->nr_owners && in->owner_tgid[i] == tgid) {
+				slot = i;
+				break;
+			}
+		}
+	}
+	for (i = 0; i < 2; i++) {
+		u64 valid = in->valid[i], local = in->node_doms[node][i];
+		u64 remote = valid & ~local;
+		u64 type = big ? in->big[i] : valid & ~in->big[i];
+		u64 other = 0, clean;
+
+		if (avoid_owners)
+			other = in->owned[i] &
+				~(slot >= 0 && slot < SOFT_TIER_OWNERS ?
+				  in->owner_doms[slot][i] : 0);
+		clean = ~(in->stealee[i] | other);
+		cpuc->soft_doms[0][i] = local & type & clean;
+		cpuc->soft_doms[SOFT_TIER_OTHER_TYPE][i] = local & clean;
+		cpuc->soft_doms[SOFT_TIER_REMOTE][i] = remote & type & clean;
+		cpuc->soft_doms[SOFT_TIER_REMOTE | SOFT_TIER_OTHER_TYPE][i] =
+			remote & clean;
+		cpuc->soft_doms[SOFT_TIER_SHARE][i] = local & type;
+		cpuc->soft_doms[SOFT_TIER_SHARE | SOFT_TIER_OTHER_TYPE][i] = local;
+		cpuc->soft_doms[SOFT_TIER_SHARE | SOFT_TIER_REMOTE][i] = remote & type;
+		cpuc->soft_doms[SOFT_TIER_SHARE | SOFT_TIER_REMOTE |
+				SOFT_TIER_OTHER_TYPE][i] = remote;
+	}
+	return true;
+}
+
 /* Dispatch needs only these fields, rather than the full picker context. */
 struct soft_capacity_ctx {
 	const struct task_struct *p;
@@ -812,7 +945,7 @@ static __noinline s32 pick_steady_capacity(struct soft_capacity_ctx *ctx, s32 no
 	struct bpf_cpumask *steady = soft_affinity_cpumask;
 	bool avoid_owners = soft_affinity_active() &&
 		!soft_affinity_ipc_active(ctx->taskc) && !(ctx->p->flags & PF_KTHREAD);
-	bool allowed = false;
+	bool allowed = false, big;
 	s32 cpu;
 	int pass, tier;
 
@@ -820,8 +953,9 @@ static __noinline s32 pick_steady_capacity(struct soft_capacity_ctx *ctx, s32 no
 	    bpf_cpumask_empty(cast_mask(steady)))
 		return -ENOENT;
 	ctx->soft_node_overflow = false;
-	soft_steady_tiers(cpuc, node, ctx->p->tgid, is_perf_cri(ctx->taskc),
-			  avoid_owners);
+	big = is_perf_cri(ctx->taskc);
+	if (!soft_steady_tiers_fast(cpuc, node, ctx->p->tgid, big, avoid_owners))
+		soft_steady_tiers_slow(cpuc, node, ctx->p->tgid, big, avoid_owners);
 	bpf_for(pass, 0, 2) {
 		bool outside = pass != 0;
 		u64 *seen = cpuc->soft_seen;

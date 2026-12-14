@@ -1108,6 +1108,7 @@ int soft_affinity_init(void);
 extern struct bpf_cpumask __kptr *soft_affinity_cpumask;
 extern u32 soft_llc_owner[LAVD_CPDOM_MAX_NR];
 void soft_affinity_init_cpdom(u32 cpdom_id, u32 llc_id);
+void soft_affinity_refresh_tiers(void);
 void soft_affinity_update_cpu(struct cpu_ctx *cpuc);
 bool soft_affinity_cpu_steady(s32 cpu);
 bool soft_affinity_allow_pick(struct pick_ctx *ctx);
