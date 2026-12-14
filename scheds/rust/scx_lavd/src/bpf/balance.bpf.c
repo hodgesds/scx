@@ -103,7 +103,7 @@ classify_cpdom(struct cpdom_ctx *cpdomc, u64 total_load_invr,
 		WRITE_ONCE(cpdomc->stealer_budget_invr, stealer_budget);
 		WRITE_ONCE(cpdomc->stealee_budget_invr, 0);
 		WRITE_ONCE(cpdomc->is_stealer, true);
-		WRITE_ONCE(cpdomc->is_stealee, false);
+		cpdom_set_stealee(cpdomc, false);
 		debugln("load_balance: cpdom%llu becomes a stealer", cpdomc->id);
 		return 0;
 	}
@@ -141,7 +141,7 @@ classify_cpdom(struct cpdom_ctx *cpdomc, u64 total_load_invr,
 		WRITE_ONCE(cpdomc->stealee_budget_invr, stealee_budget_invr);
 		WRITE_ONCE(cpdomc->stealer_budget_invr, 0);
 		WRITE_ONCE(cpdomc->is_stealer, false);
-		WRITE_ONCE(cpdomc->is_stealee, true);
+		cpdom_set_stealee(cpdomc, true);
 		debugln("load_balance: cpdom%llu becomes a stealee", cpdomc->id);
 		return 1;
 	}
@@ -150,7 +150,7 @@ reset_role:
 	WRITE_ONCE(cpdomc->stealee_budget_invr, 0);
 	WRITE_ONCE(cpdomc->stealer_budget_invr, 0);
 	WRITE_ONCE(cpdomc->is_stealer, false);
-	WRITE_ONCE(cpdomc->is_stealee, false);
+	cpdom_set_stealee(cpdomc, false);
 	return 0;
 }
 
@@ -253,7 +253,7 @@ reset_and_skip_lb:
 			WRITE_ONCE(cpdomc->stealee_budget_invr, 0);
 			WRITE_ONCE(cpdomc->stealer_budget_invr, 0);
 			WRITE_ONCE(cpdomc->is_stealer, false);
-			WRITE_ONCE(cpdomc->is_stealee, false);
+			cpdom_set_stealee(cpdomc, false);
 		}
 		sys_stat.nr_stealee = 0;
 	}
@@ -578,7 +578,7 @@ static bool try_to_steal_task(struct cpdom_ctx *cpdomc)
 			 */
 			if (consume_dsq(cpdomc_pick, dsq_id)) {
 				if (no_fast_lb) {
-					WRITE_ONCE(cpdomc_pick->is_stealee, false);
+					cpdom_set_stealee(cpdomc_pick, false);
 					WRITE_ONCE(cpdomc->is_stealer, false);
 				} else {
 					decrement_stealee_budget(cpdomc_pick, task_load);

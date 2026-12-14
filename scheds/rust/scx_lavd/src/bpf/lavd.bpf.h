@@ -369,6 +369,87 @@ struct cpdom_ctx {
 #define get_neighbor_id(cpdomc, d, i) ((cpdomc)->neighbor_ids[((d) * LAVD_CPDOM_MAX_NR) + (i)])
 
 /*
+ * Soft partitioning's domain summaries, one bit per domain: whose idle CPU
+ * mask (SOFT_IDLE_CPU) or fully idle core mask (SOFT_IDLE_CORE) is nonempty,
+ * so that soft searches across many domains probe only those with something
+ * idle, and which are stealees (SOFT_STEALEE), so that classifying a domain
+ * does not read its context. Hints, like the masks. They share one cacheline,
+ * which only domain transitions write.
+ */
+enum {
+	SOFT_IDLE_CPU = 0,
+	SOFT_IDLE_CORE = 2,
+	SOFT_STEALEE = 4,
+	SOFT_IDLE_WORDS = 8,
+};
+extern u64 soft_idle_doms[SOFT_IDLE_WORDS];
+extern const volatile bool enable_soft_partitioning;
+
+static __always_inline u64 *soft_idle_word(u32 set, u32 dom, u64 *bit)
+{
+	u32 idx;
+
+	if (dom >= LAVD_CPDOM_MAX_NR || set > SOFT_STEALEE)
+		return NULL;
+	idx = set + (dom >> 6);
+	barrier_var(idx);
+	if (idx >= SOFT_IDLE_WORDS)
+		return NULL;
+	*bit = 1ULL << (dom & 63);
+	return &soft_idle_doms[idx];
+}
+
+/* @dom's mask of @set just gained a bit. Test first to spare the cacheline. */
+static __always_inline void soft_idle_doms_mark(u32 set, u32 dom)
+{
+	u64 bit, *word = soft_idle_word(set, dom, &bit);
+
+	if (word && !(READ_ONCE(*word) & bit))
+		__sync_fetch_and_or(word, bit);
+}
+
+/*
+ * @dom's mask of @set may have become empty. A setter that tested the summary
+ * before this clears it set its own mask bit first, so the recheck sees it.
+ */
+static __always_inline void soft_idle_doms_sync(u32 set, u32 dom,
+						 struct bpf_cpumask *mask)
+{
+	u64 bit, *word;
+
+	if (!bpf_cpumask_empty(cast_mask(mask))) {
+		soft_idle_doms_mark(set, dom);
+		return;
+	}
+	word = soft_idle_word(set, dom, &bit);
+	if (!word || !(READ_ONCE(*word) & bit))
+		return;
+	__sync_fetch_and_and(word, ~bit);
+	if (!bpf_cpumask_empty(cast_mask(mask)))
+		__sync_fetch_and_or(word, bit);
+}
+
+static __always_inline void soft_stealee_mark(u32 dom, bool on)
+{
+	u64 bit, *word = soft_idle_word(SOFT_STEALEE, dom, &bit);
+
+	if (!word || !(READ_ONCE(*word) & bit) == !on)
+		return;
+	if (on)
+		__sync_fetch_and_or(word, bit);
+	else
+		__sync_fetch_and_and(word, ~bit);
+}
+
+/* Set @cpdomc's stealee flag, and its summary bit with soft partitioning. */
+static __always_inline void cpdom_set_stealee(struct cpdom_ctx *cpdomc, bool on)
+{
+	WRITE_ONCE(cpdomc->is_stealee, on);
+	if (enable_soft_partitioning)
+		soft_stealee_mark(cpdomc->id, on);
+}
+
+/*
  * Atomically subtract @amount from the stealee's egress budget. Concurrent
  * stealers on other CPUs may call this in parallel, so use __sync_fetch_and_sub
  * to avoid race conditions. The signed s64 field lets the counter go slightly
@@ -383,7 +464,7 @@ static __always_inline void decrement_stealee_budget(struct cpdom_ctx *cpdomc,
 	__sync_fetch_and_sub(&cpdomc->stealee_budget_invr, amount);
 
 	if (READ_ONCE(cpdomc->stealee_budget_invr) <= 0)
-		WRITE_ONCE(cpdomc->is_stealee, false);
+		cpdom_set_stealee(cpdomc, false);
 }
 
 /*
@@ -1102,63 +1183,6 @@ static __always_inline bool soft_affinity_ipc_active(task_ctx *taskc)
 
 	return until && soft_ipc_active(until,
 				       bpf_ktime_get_ns() / LAVD_SOFT_EPOCH_NS);
-}
-
-/*
- * One bit per domain whose idle CPU mask (SOFT_IDLE_CPU) or fully idle core
- * mask (SOFT_IDLE_CORE) is nonempty, so that soft searches across many
- * domains probe only those with something idle. Hints, like the masks. Both
- * summaries share one cacheline, which only domain transitions write.
- */
-enum {
-	SOFT_IDLE_CPU = 0,
-	SOFT_IDLE_CORE = 2,
-	SOFT_IDLE_WORDS = 8,
-};
-extern u64 soft_idle_doms[SOFT_IDLE_WORDS];
-
-static __always_inline u64 *soft_idle_word(u32 set, u32 dom, u64 *bit)
-{
-	u32 idx;
-
-	if (dom >= LAVD_CPDOM_MAX_NR || set > SOFT_IDLE_CORE)
-		return NULL;
-	idx = set + (dom >> 6);
-	barrier_var(idx);
-	if (idx >= SOFT_IDLE_WORDS)
-		return NULL;
-	*bit = 1ULL << (dom & 63);
-	return &soft_idle_doms[idx];
-}
-
-/* @dom's mask of @set just gained a bit. Test first to spare the cacheline. */
-static __always_inline void soft_idle_doms_mark(u32 set, u32 dom)
-{
-	u64 bit, *word = soft_idle_word(set, dom, &bit);
-
-	if (word && !(READ_ONCE(*word) & bit))
-		__sync_fetch_and_or(word, bit);
-}
-
-/*
- * @dom's mask of @set may have become empty. A setter that tested the summary
- * before this clears it set its own mask bit first, so the recheck sees it.
- */
-static __always_inline void soft_idle_doms_sync(u32 set, u32 dom,
-						 struct bpf_cpumask *mask)
-{
-	u64 bit, *word;
-
-	if (!bpf_cpumask_empty(cast_mask(mask))) {
-		soft_idle_doms_mark(set, dom);
-		return;
-	}
-	word = soft_idle_word(set, dom, &bit);
-	if (!word || !(READ_ONCE(*word) & bit))
-		return;
-	__sync_fetch_and_and(word, ~bit);
-	if (!bpf_cpumask_empty(cast_mask(mask)))
-		__sync_fetch_and_or(word, bit);
 }
 
 int soft_affinity_init(void);

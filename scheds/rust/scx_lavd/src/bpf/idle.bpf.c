@@ -974,7 +974,7 @@ found:
 	 */
 	if (stealer_only && no_fast_lb) {
 		WRITE_ONCE(mig_cpdc->is_stealer, false);
-		WRITE_ONCE(cpdc->is_stealee, false);
+		cpdom_set_stealee(cpdc, false);
 	}
 	debugln("migrate: neighbor %s[pid%d] cpdom%llu -> cpdom%llu cpu%d",
 		ctx->p->comm, ctx->p->pid, cpdc->id, mig_cpdc->id, cpu);

@@ -826,7 +826,6 @@ enum {
 struct soft_tier_inputs {
 	u64 valid[2];
 	u64 big[2];
-	u64 stealee[2];
 	u64 owned[2];				/* domains whose LLC has an owner */
 	u64 node_doms[SOFT_TIER_NODES][2];
 	u64 owner_doms[SOFT_TIER_OWNERS][2];
@@ -838,9 +837,9 @@ static struct soft_tier_inputs soft_tier_inputs[2];
 static u32 soft_tier_gen;	/* soft_tier_inputs[gen & 1] is current; 0 until built */
 
 /*
- * Rebuild the steady tier inputs from the balancer's new plan and the current
- * cache owners. Stealees a steal clears, and owners userspace changes, show
- * up at the next interval.
+ * Rebuild the steady tier inputs from the current domains and cache owners.
+ * Owners that userspace changes show up at the next interval; stealees come
+ * from their live summary instead, since a steal clears them mid-interval.
  */
 __hidden void soft_affinity_refresh_tiers(void)
 {
@@ -873,8 +872,8 @@ __hidden void soft_affinity_refresh_tiers(void)
 			in->node_overflow = 1;
 		if (cpdc->is_big)
 			doms_add(&in->big[0], &in->big[1], dom);
-		if (READ_ONCE(cpdc->is_stealee))
-			doms_add(&in->stealee[0], &in->stealee[1], dom);
+		/* Repair a mirror bit that racing stealee writers left stale. */
+		soft_stealee_mark(dom, READ_ONCE(cpdc->is_stealee));
 		owner = cache_owner(cpdc->llc_id);
 		if (!owner)
 			continue;
@@ -931,7 +930,7 @@ static __noinline bool soft_steady_tiers_fast(struct cpu_ctx *cpuc, s32 node,
 			other = in->owned[i] &
 				~(slot >= 0 && slot < SOFT_TIER_OWNERS ?
 				  in->owner_doms[slot][i] : 0);
-		clean = ~(in->stealee[i] | other);
+		clean = ~(READ_ONCE(soft_idle_doms[SOFT_STEALEE + i]) | other);
 		cpuc->soft_doms[0][i] = local & type & clean;
 		cpuc->soft_doms[SOFT_TIER_OTHER_TYPE][i] = local & clean;
 		cpuc->soft_doms[SOFT_TIER_REMOTE][i] = remote & type & clean;
@@ -1302,7 +1301,7 @@ __hidden s32 soft_affinity_pick(struct pick_ctx *ctx, s64 *home_cpu)
 	steady = soft_affinity_cpumask;
 	if (!home || !eligible || !scratch || !steady)
 		return -ENOENT;
-	/* Domain validity, type and stealees come from the balancer's interval. */
+	/* Domain validity and type come from the balancer's interval. */
 	gen = READ_ONCE(soft_tier_gen);
 	in = gen ? MEMBER_VPTR(soft_tier_inputs, [gen & 1]) : NULL;
 	if (!in)
@@ -1331,8 +1330,8 @@ __hidden s32 soft_affinity_pick(struct pick_ctx *ctx, s64 *home_cpu)
 		valid_lo = llc_doms[0] & in->valid[0];
 		valid_hi = llc_doms[1] & in->valid[1];
 		/* A stealee domain stays usable only as prev_cpu's own. */
-		dom_lo = valid_lo & ~in->stealee[0];
-		dom_hi = valid_hi & ~in->stealee[1];
+		dom_lo = valid_lo & ~READ_ONCE(soft_idle_doms[SOFT_STEALEE]);
+		dom_hi = valid_hi & ~READ_ONCE(soft_idle_doms[SOFT_STEALEE + 1]);
 		if (doms_has(valid_lo, valid_hi, prev_dom))
 			doms_add(&dom_lo, &dom_hi, prev_dom);
 		set = cpuc->soft_doms[SOFT_HOME_ALL];
