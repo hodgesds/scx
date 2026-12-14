@@ -138,6 +138,13 @@ enum consts_internal {
 	LAVD_FORCE_STEAL_BACKOFF_NS	= 1000000ULL,	/* 1 ms */
 
 	LAVD_SOFT_DOM_SETS		= 8,	/* soft-affinity domain sets per CPU */
+	/*
+	 * Soft affinity batches per-task runtime: llc_history learns from at
+	 * least this much, and group runtime, which userspace reads once per
+	 * planner interval, is credited in batches of about this much.
+	 */
+	LAVD_SOFT_LEARN_NS		= (1ULL * NSEC_PER_MSEC),
+	LAVD_SOFT_ACC_FLUSH_NS		= (1ULL * NSEC_PER_MSEC),
 
 	LAVD_FUTEX_OP_INVALID		= -1,
 };
@@ -226,6 +233,8 @@ struct task_ctx {
 	 * it, unlike llc_history, which wakers on other CPUs update.
 	 */
 	u64	soft_pending_runtime;
+	u64	soft_acc_runtime;	/* runtime not yet credited to soft_group */
+	u8	soft_acc_llc;		/* llc that soft_acc_runtime ran on */
 
 	/* --- cacheline 2 boundary (128 bytes): enqueue/wakeup hot --- */
 	/*

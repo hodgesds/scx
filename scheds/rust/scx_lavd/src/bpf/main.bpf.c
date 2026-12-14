@@ -615,7 +615,8 @@ static void account_task_runtime(struct task_struct *p,
 		} else {
 			soft_affinity_account(taskc, task_time_wall, cpuc->llc_id);
 			/* Dispatch refills accumulate; subject callbacks learn locality. */
-			if (may_resolve)
+			if (may_resolve &&
+			    taskc->soft_pending_runtime >= LAVD_SOFT_LEARN_NS)
 				soft_affinity_learn(taskc, cpuc);
 		}
 	}

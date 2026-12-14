@@ -17,14 +17,6 @@ u32 soft_llc_owner[LAVD_CPDOM_MAX_NR];
 /* Valid domains of each LLC, one bit per domain ID. */
 static u64 soft_llc_doms[LAVD_CPDOM_MAX_NR][2];
 
-enum {
-	/*
-	 * Learn LLC preferences from batches of at least this much runtime.
-	 * Preferences change over many slices, and each update rewrites
-	 * llc_history, which wakers on other CPUs also write.
-	 */
-	LAVD_SOFT_LEARN_NS	= 1ULL * NSEC_PER_MSEC,
-};
 
 _Static_assert(LAVD_SOFT_LLC_WORDS == 2, "home snapshots require two LLC words");
 _Static_assert(LAVD_SOFT_CPU_SCALE == LAVD_SCALE, "CPU capacity units must match");
@@ -293,6 +285,8 @@ __hidden void soft_affinity_init_task(struct task_struct *p,
 	WRITE_ONCE(history->preferred_llcs[0], 0);
 	WRITE_ONCE(history->preferred_llcs[1], 0);
 	WRITE_ONCE(taskc->soft_pending_runtime, 0);
+	WRITE_ONCE(taskc->soft_acc_runtime, 0);
+	WRITE_ONCE(taskc->soft_acc_llc, LAVD_CPDOM_MAX_NR);
 	/* A probe read converts the pointer to a scalar the verifier can hash. */
 	history->seed = bpf_probe_read_kernel(&address, sizeof(address), &identity) ?
 			bpf_get_prandom_u32() : soft_llc_hash(address);
@@ -390,19 +384,40 @@ __hidden void soft_affinity_running(struct task_struct *p,
 		scx_free(&group_allocator, new);
 }
 
+/* Credit @taskc's batched runtime to @group, at the LLC it ran on. */
+static __always_inline void soft_acc_flush(task_ctx *taskc,
+					   struct soft_affinity_group __arena *group)
+{
+	u64 runtime = taskc->soft_acc_runtime;
+	u8 llc = taskc->soft_acc_llc;
+
+	if (group && runtime && llc < LAVD_CPDOM_MAX_NR)
+		__sync_fetch_and_add(&group->runtime_by_llc[llc], runtime);
+	WRITE_ONCE(taskc->soft_acc_runtime, 0);
+}
+
+/*
+ * Only the task's CPU accounts and learns, under its rq lock, so the
+ * per-task batches need no atomics. Group runtime is shared by every thread
+ * of a process and is credited in batches, at the LLC each batch ran on.
+ */
 __hidden void soft_affinity_account(task_ctx __arg_arena *taskc, u64 runtime,
 				   u8 llc)
 {
 	struct soft_affinity_group __arena *group;
 
+	if (!runtime)
+		return;
 	bpf_rcu_read_lock();
 	group = READ_ONCE(taskc->soft_group);
-	if (runtime) {
-		if (group && llc < LAVD_CPDOM_MAX_NR)
-			__sync_fetch_and_add(&group->runtime_by_llc[llc], runtime);
-		/* Only the task's CPU accounts and learns, under its rq lock. */
-		taskc->soft_pending_runtime += runtime;
+	if (llc != taskc->soft_acc_llc) {
+		soft_acc_flush(taskc, group);
+		WRITE_ONCE(taskc->soft_acc_llc, llc);
 	}
+	taskc->soft_acc_runtime += runtime;
+	if (taskc->soft_acc_runtime >= LAVD_SOFT_ACC_FLUSH_NS)
+		soft_acc_flush(taskc, group);
+	taskc->soft_pending_runtime += runtime;
 	bpf_rcu_read_unlock();
 }
 
@@ -506,6 +521,7 @@ __hidden void soft_affinity_exit(task_ctx __arg_arena *taskc)
 	bool retire = false;
 
 	bpf_rcu_read_lock();
+	soft_acc_flush(taskc, READ_ONCE(taskc->soft_group));
 	{
 		guard(scx_spin_lock_irqsave)(&group_lock);
 		group = taskc->soft_group;
