@@ -364,6 +364,20 @@ static bool soft_warm_cpu_ok(struct pick_ctx *ctx, s32 cpu)
 	       soft_affinity_cpu_steady(cpu);
 }
 
+/* Is @cpu's whole core idle? Every idle CPU is a whole core without SMT. */
+static bool soft_core_idle(s32 cpu)
+{
+	struct cpu_ctx *cpuc = get_cpu_ctx_id(cpu);
+	struct bpf_cpumask *idle;
+
+	if (!is_smt_active)
+		return true;
+	if (!cpuc)
+		return false;
+	idle = MEMBER_VPTR(cpdom_idle_smtmask, [cpuc->cpdom_id]);
+	return idle && bpf_cpumask_test_cpu(cpu, cast_mask(idle));
+}
+
 /*
  * For preemption-vulnerable tasks, repartition active/overflow masks based
  * on the pre-computed steady_cpumask. Steady (non-turbulent) CPUs become
@@ -1128,27 +1142,17 @@ s32 pick_idle_cpu(struct pick_ctx *ctx, bool extend_ovrflw, bool *is_idle)
 	}
 
 	/*
-	 * prev_cpu and its SMT sibling share the task's warm L1 and L2. Take
-	 * prev_cpu, then the sibling, while idle and in the home, before
-	 * searching the rest of it.
+	 * Take prev_cpu while its whole core is idle and in the home: its L1,
+	 * L2 and TLB are warm and no sibling competes for them. Otherwise the
+	 * home search looks for an idle core first.
 	 */
 	if (prefer_home && ctx->prev_cpu >= 0 &&
-	    soft_affinity_cpu_home(ctx->taskc, ctx->prev_cpu)) {
-		u32 prev = ctx->prev_cpu, sib = prev;
-
-		/* The verifier needs the bound on the index it sees. */
-		barrier_var(prev);
-		if (prev < LAVD_CPU_ID_MAX)
-			sib = cpu_sibling[prev];
-		if (soft_warm_cpu_ok(ctx, prev) && claim_idle_cpu(prev))
-			cpu = prev;
-		else if (is_smt_active && sib != prev && sib < nr_cpu_ids &&
-			 soft_warm_cpu_ok(ctx, sib) && claim_idle_cpu(sib))
-			cpu = sib;
-		if (cpu >= 0) {
-			ctx->taskc->soft_pick_reason = LAVD_SOFT_WARM;
-			goto idle_out;
-		}
+	    soft_affinity_cpu_home(ctx->taskc, ctx->prev_cpu) &&
+	    soft_warm_cpu_ok(ctx, ctx->prev_cpu) && soft_core_idle(ctx->prev_cpu) &&
+	    claim_idle_cpu(ctx->prev_cpu)) {
+		ctx->taskc->soft_pick_reason = LAVD_SOFT_WARM;
+		cpu = ctx->prev_cpu;
+		goto idle_out;
 	}
 
 	/* Return from spill CPUs to the origin node when a home CPU is idle. */

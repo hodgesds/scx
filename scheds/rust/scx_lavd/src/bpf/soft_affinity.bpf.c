@@ -1288,7 +1288,7 @@ __hidden s32 soft_affinity_pick(struct pick_ctx *ctx, s64 *home_cpu)
 	struct soft_tier_inputs *in;
 	u64 lo, hi, preferred_lo, preferred_hi;
 	u32 primary, gen, prev_dom;
-	bool big;
+	bool big, prev_tried = ctx->prev_cpu < 0;
 	s32 cpu;
 	int attempt, i;
 
@@ -1361,28 +1361,14 @@ __hidden s32 soft_affinity_pick(struct pick_ctx *ctx, s64 *home_cpu)
 	 * Search the primary, preferred and home LLCs in turn for an idle core,
 	 * then for any idle CPU, first on the task's core type and then on the
 	 * other. Each attempt searches only the domains that the attempts
-	 * before it with the same scope have not.
+	 * before it with the same scope have not. A whole idle core anywhere in
+	 * the home comes before sharing a core with a busy sibling.
 	 */
 	bpf_for(attempt, 0, 12) {
 		bool other_type = attempt >= 6;
 		u64 scope = attempt % 6 < 3 ? SCX_PICK_IDLE_CORE : 0;
 		u32 preference = attempt % 3;
 		u64 inner_lo = 0, inner_hi = 0, type_lo, type_hi;
-
-		/*
-		 * Like the regular picker, keep an idle prev_cpu in the home
-		 * before looking beyond the primary LLC for an idle core. Its
-		 * L1, L2 and TLB are warm, and moving within the home gains no
-		 * cache locality.
-		 */
-		if (attempt == 1 && ctx->prev_cpu >= 0) {
-			doms_get(cpuc, SOFT_HOME_ALL, &lo, &hi);
-			doms_get(cpuc, SOFT_HOME_OWN_TYPE, &type_lo, &type_hi);
-			cpu = claim_warm_cpu(ctx->prev_cpu, scratch, 0, lo & type_lo,
-					     hi & type_hi);
-			if (cpu >= 0)
-				return cpu;
-		}
 
 		doms_get(cpuc, preference, &lo, &hi);
 		if (preference)
@@ -1392,6 +1378,18 @@ __hidden s32 soft_affinity_pick(struct pick_ctx *ctx, s64 *home_cpu)
 		hi &= ~inner_hi & (other_type ? ~type_hi : type_hi);
 		if (!(lo | hi))
 			continue;
+		/*
+		 * With no whole core idle, keep an idle prev_cpu in the home
+		 * before another CPU with a busy sibling: its L1, L2 and TLB
+		 * are warm, and moving within the home gains no locality.
+		 */
+		if (!scope && !prev_tried) {
+			prev_tried = true;
+			doms_get(cpuc, SOFT_HOME_ALL, &type_lo, &type_hi);
+			cpu = claim_warm_cpu(ctx->prev_cpu, scratch, 0, type_lo, type_hi);
+			if (cpu >= 0)
+				return cpu;
+		}
 		cpu = pick_home_idle_cpu(ctx->prev_cpu, scratch, scope, lo, hi);
 		if (cpu >= 0)
 			return cpu;
