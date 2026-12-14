@@ -1146,6 +1146,21 @@ __hidden s32 soft_affinity_pick(struct pick_ctx *ctx, s64 *home_cpu)
 		u32 preference = attempt % 3;
 		u64 inner_lo = 0, inner_hi = 0, type_lo, type_hi;
 
+		/*
+		 * Like the regular picker, keep an idle prev_cpu in the home
+		 * before looking beyond the primary LLC for an idle core. Its
+		 * L1, L2 and TLB are warm, and moving within the home gains no
+		 * cache locality.
+		 */
+		if (attempt == 1 && ctx->prev_cpu >= 0) {
+			doms_get(cpuc, SOFT_HOME_ALL, &lo, &hi);
+			doms_get(cpuc, SOFT_HOME_OWN_TYPE, &type_lo, &type_hi);
+			cpu = claim_warm_cpu(ctx->prev_cpu, scratch, 0, lo & type_lo,
+					     hi & type_hi);
+			if (cpu >= 0)
+				return cpu;
+		}
+
 		doms_get(cpuc, preference, &lo, &hi);
 		if (preference)
 			doms_get(cpuc, preference - 1, &inner_lo, &inner_hi);
