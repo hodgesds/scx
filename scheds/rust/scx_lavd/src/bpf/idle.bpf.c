@@ -46,10 +46,12 @@ void idle_mask_set(s32 cpu, struct bpf_cpumask *mask)
 }
 
 static __always_inline
-void idle_mask_clear(s32 cpu, struct bpf_cpumask *mask)
+bool idle_mask_clear(s32 cpu, struct bpf_cpumask *mask)
 {
-	if (bpf_cpumask_test_cpu(cpu, cast_mask(mask)))
-		bpf_cpumask_clear_cpu(cpu, mask);
+	if (!bpf_cpumask_test_cpu(cpu, cast_mask(mask)))
+		return false;
+	bpf_cpumask_clear_cpu(cpu, mask);
+	return true;
 }
 
 static __always_inline
@@ -74,6 +76,8 @@ void set_cpu_idle_state(struct cpu_ctx *cpuc, s32 cpu)
 		return;
 
 	idle_mask_set(cpu, i_mask);
+	if (enable_soft_partitioning)
+		soft_idle_doms_mark(SOFT_IDLE_CPU, cpdom_id);
 
 	if (!is_smt_active)
 		return;
@@ -91,6 +95,8 @@ void set_cpu_idle_state(struct cpu_ctx *cpuc, s32 cpu)
 	if (sib >= nr_cpu_ids ||
 	    !bpf_cpumask_test_cpu(sib, cast_mask(online_mask))) {
 		idle_mask_set(cpu, is_mask);
+		if (enable_soft_partitioning)
+			soft_idle_doms_mark(SOFT_IDLE_CORE, cpdom_id);
 		return;
 	}
 
@@ -101,6 +107,8 @@ void set_cpu_idle_state(struct cpu_ctx *cpuc, s32 cpu)
 	if (bpf_cpumask_test_cpu(sib, cast_mask(i_mask))) {
 		idle_mask_set(cpu, is_mask);
 		idle_mask_set(sib, is_mask);
+		if (enable_soft_partitioning)
+			soft_idle_doms_mark(SOFT_IDLE_CORE, cpdom_id);
 	}
 }
 
@@ -113,8 +121,9 @@ void set_cpu_idle_state(struct cpu_ctx *cpuc, s32 cpu)
 __hidden
 bool clear_cpu_idle_state(struct cpu_ctx *cpuc, s32 cpu)
 {
-	struct bpf_cpumask *i_mask, *is_mask, *online_mask;
+	struct bpf_cpumask *i_mask, *is_mask = NULL, *online_mask;
 	u64 cpdom_id = cpuc->cpdom_id;
+	bool core_cleared = false, claimed;
 	u32 sib;
 
 	i_mask = MEMBER_VPTR(cpdom_idle_cpumask, [cpdom_id]);
@@ -124,7 +133,7 @@ bool clear_cpu_idle_state(struct cpu_ctx *cpuc, s32 cpu)
 
 	if (is_smt_active && cpu >= 0 && cpu < LAVD_CPU_ID_MAX &&
 	    (is_mask = MEMBER_VPTR(cpdom_idle_smtmask, [cpdom_id]))) {
-		idle_mask_clear(cpu, is_mask);
+		core_cleared = idle_mask_clear(cpu, is_mask);
 
 		/*
 		 * The online sibling loses its hint too, unless @cpu itself
@@ -133,11 +142,19 @@ bool clear_cpu_idle_state(struct cpu_ctx *cpuc, s32 cpu)
 		sib = cpu_sibling[cpu];
 		if (sib < nr_cpu_ids &&
 		    bpf_cpumask_test_cpu(sib, cast_mask(online_mask)) &&
-		    bpf_cpumask_test_cpu(cpu, cast_mask(online_mask)))
-			idle_mask_clear(sib, is_mask);
+		    bpf_cpumask_test_cpu(cpu, cast_mask(online_mask)) &&
+		    idle_mask_clear(sib, is_mask))
+			core_cleared = true;
 	}
 
-	return idle_mask_test_and_clear(cpu, i_mask);
+	claimed = idle_mask_test_and_clear(cpu, i_mask);
+	if (enable_soft_partitioning) {
+		if (core_cleared && is_mask)
+			soft_idle_doms_sync(SOFT_IDLE_CORE, cpdom_id, is_mask);
+		if (claimed)
+			soft_idle_doms_sync(SOFT_IDLE_CPU, cpdom_id, i_mask);
+	}
+	return claimed;
 }
 
 /*

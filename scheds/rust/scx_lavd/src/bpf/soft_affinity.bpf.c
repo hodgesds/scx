@@ -16,6 +16,7 @@ private(LAVD_SOFT) struct bpf_cpumask __kptr *soft_affinity_cpumask;
 u32 soft_llc_owner[LAVD_CPDOM_MAX_NR];
 /* Valid domains of each LLC, one bit per domain ID. */
 static u64 soft_llc_doms[LAVD_CPDOM_MAX_NR][2];
+u64 soft_idle_doms[SOFT_IDLE_WORDS] __attribute__((aligned(CACHELINE_SIZE)));
 
 
 _Static_assert(LAVD_SOFT_LLC_WORDS == 2, "home snapshots require two LLC words");
@@ -620,12 +621,25 @@ static __always_inline void doms_add(u64 *lo, u64 *hi, u32 dom)
 		*hi |= 1ULL << (dom - 64);
 }
 
+/* Resynchronize @dom's idle summaries with its masks. */
+static void soft_idle_doms_resync(u32 dom)
+{
+	struct bpf_cpumask *mask = MEMBER_VPTR(cpdom_idle_cpumask, [dom]);
+
+	if (mask)
+		soft_idle_doms_sync(SOFT_IDLE_CPU, dom, mask);
+	mask = MEMBER_VPTR(cpdom_idle_smtmask, [dom]);
+	if (mask && is_smt_active)
+		soft_idle_doms_sync(SOFT_IDLE_CORE, dom, mask);
+}
+
 __hidden void soft_affinity_init_cpdom(u32 cpdom_id, u32 llc_id)
 {
 	u64 *doms = MEMBER_VPTR(soft_llc_doms, [llc_id][0]);
 
 	if (doms)
 		doms_add(&doms[0], &doms[1], cpdom_id);
+	soft_idle_doms_resync(cpdom_id);
 }
 
 static __always_inline bool doms_has(u64 lo, u64 hi, u32 dom)
@@ -714,10 +728,17 @@ static __noinline s32 claim_warm_cpu(s32 prev_cpu, struct bpf_cpumask *mask,
 static s32 pick_home_idle_cpu(s32 prev_cpu, struct bpf_cpumask *mask,
 			      u64 scope, u64 lo, u64 hi)
 {
-	s32 cpu = prev_cpu >= 0 ? claim_warm_cpu(prev_cpu, mask, scope, lo, hi) :
-				  -ENOENT;
+	u32 set = (scope & SCX_PICK_IDLE_CORE) && is_smt_active ?
+		  SOFT_IDLE_CORE : SOFT_IDLE_CPU;
+	s32 cpu;
 	int i, dom;
 
+	/* Probe only the domains whose summary shows something idle. */
+	lo &= READ_ONCE(soft_idle_doms[set]);
+	hi &= READ_ONCE(soft_idle_doms[set + 1]);
+	if (!(lo | hi))
+		return -ENOENT;
+	cpu = prev_cpu >= 0 ? claim_warm_cpu(prev_cpu, mask, scope, lo, hi) : -ENOENT;
 	if (cpu >= 0)
 		return cpu;
 	bpf_for(i, 0, LAVD_CPDOM_MAX_NR) {
@@ -843,6 +864,7 @@ __hidden void soft_affinity_refresh_tiers(void)
 		cpdc = MEMBER_VPTR(cpdom_ctxs, [dom]);
 		if (!cpdc || !cpdc->is_valid)
 			continue;
+		soft_idle_doms_resync(dom);
 		doms_add(&in->valid[0], &in->valid[1], dom);
 		node = cpdc->numa_id;
 		if (node < SOFT_TIER_NODES)
@@ -1042,6 +1064,7 @@ __hidden __noinline s32 soft_affinity_probe_steady(struct task_struct *p,
 	struct cpdom_ctx *cpdc = MEMBER_VPTR(cpdom_ctxs, [cpuc->cpdom_id]);
 	struct bpf_cpumask *mask = cpuc->temp_mask, *eligible = cpuc->o_mask;
 	struct bpf_cpumask *steady, *active, *overflow;
+	u64 idle_lo, idle_hi;
 	s32 node, cpu = -EACCES;
 	int pass, dom;
 
@@ -1062,6 +1085,8 @@ __hidden __noinline s32 soft_affinity_probe_steady(struct task_struct *p,
 		bpf_cpumask_or(eligible, cast_mask(active), cast_mask(overflow));
 		bpf_cpumask_and(mask, cast_mask(mask), cast_mask(eligible));
 	}
+	idle_lo = READ_ONCE(soft_idle_doms[SOFT_IDLE_CPU]);
+	idle_hi = READ_ONCE(soft_idle_doms[SOFT_IDLE_CPU + 1]);
 	bpf_for(pass, 0, 2) {
 		bpf_for(dom, 0, nr_cpdoms) {
 			struct bpf_cpumask *dom_mask, *idle;
@@ -1080,6 +1105,8 @@ __hidden __noinline s32 soft_affinity_probe_steady(struct task_struct *p,
 			if (!bpf_cpumask_intersects(cast_mask(dom_mask), cast_mask(mask)))
 				continue;
 			cpu = -EBUSY;
+			if (!doms_has(idle_lo, idle_hi, dom))
+				continue;
 			pick = bpf_cpumask_any_and_distribute(cast_mask(idle), cast_mask(mask));
 			if (pick >= 0 && pick < nr_cpu_ids) {
 				cpu = pick;
@@ -1258,13 +1285,13 @@ __hidden s32 soft_affinity_pick(struct pick_ctx *ctx, s64 *home_cpu)
 {
 	struct bpf_cpumask *home, *eligible, *scratch, *steady;
 	struct cpu_ctx *cpuc = ctx->cpuc_cur;
-	struct cpdom_ctx *cpdc;
 	struct cpu_ctx *prevc = get_cpu_ctx_id(ctx->prev_cpu);
+	struct soft_tier_inputs *in;
 	u64 lo, hi, preferred_lo, preferred_hi;
-	u32 primary;
+	u32 primary, gen, prev_dom;
 	bool big;
 	s32 cpu;
-	int attempt, dom, i, j;
+	int attempt, i;
 
 	if (ctx->taskc->home_numa_id < 0 || !cpuc)
 		return -ENOENT;
@@ -1275,18 +1302,25 @@ __hidden s32 soft_affinity_pick(struct pick_ctx *ctx, s64 *home_cpu)
 	steady = soft_affinity_cpumask;
 	if (!home || !eligible || !scratch || !steady)
 		return -ENOENT;
+	/* Domain validity, type and stealees come from the balancer's interval. */
+	gen = READ_ONCE(soft_tier_gen);
+	in = gen ? MEMBER_VPTR(soft_tier_inputs, [gen & 1]) : NULL;
+	if (!in)
+		return -ENOENT;
+	prev_dom = prevc ? prevc->cpdom_id : LAVD_CPDOM_MAX_NR;
 	home_llcs(ctx->taskc, &lo, &hi);
 	primary = task_llcs(ctx->taskc, lo, hi, &preferred_lo, &preferred_hi);
 	big = is_perf_cri(ctx->taskc);
 
 	/*
 	 * Classify the usable domains of the home LLCs once, rather than every
-	 * domain once per attempt. LLC sets use the domain-set layout.
+	 * domain once per attempt, from domain sets rather than each domain's
+	 * context. LLC sets use the domain-set layout.
 	 */
 	__builtin_memset(cpuc->soft_doms, 0, sizeof(cpuc->soft_doms));
 	bpf_for(i, 0, LAVD_CPDOM_MAX_NR) {
 		int llc = doms_pop(&lo, &hi);
-		u64 *llc_doms, dom_lo, dom_hi;
+		u64 *llc_doms, *set, valid_lo, valid_hi, dom_lo, dom_hi;
 
 		if (llc < 0)
 			break;
@@ -1294,26 +1328,30 @@ __hidden s32 soft_affinity_pick(struct pick_ctx *ctx, s64 *home_cpu)
 		if (!llc_doms ||
 		    (!(ctx->p->flags & PF_KTHREAD) && cache_owned_by_other(ctx->p, llc)))
 			continue;
-		dom_lo = llc_doms[0];
-		dom_hi = llc_doms[1];
-		bpf_for(j, 0, LAVD_CPDOM_MAX_NR) {
-			dom = doms_pop(&dom_lo, &dom_hi);
-			if (dom < 0)
-				break;
-			cpdc = MEMBER_VPTR(cpdom_ctxs, [dom]);
-			if (!cpdc || !cpdc->is_valid ||
-			    (READ_ONCE(cpdc->is_stealee) &&
-			     (!prevc || prevc->cpdom_id != dom)))
-				continue;
-			doms_put(cpuc, SOFT_HOME_ALL, dom);
-			if (soft_llc_contains(preferred_lo, preferred_hi, llc))
-				doms_put(cpuc, SOFT_HOME_PREFERRED, dom);
-			if (llc == primary)
-				doms_put(cpuc, SOFT_HOME_PRIMARY, dom);
-			if (cpdc->is_big == big)
-				doms_put(cpuc, SOFT_HOME_OWN_TYPE, dom);
+		valid_lo = llc_doms[0] & in->valid[0];
+		valid_hi = llc_doms[1] & in->valid[1];
+		/* A stealee domain stays usable only as prev_cpu's own. */
+		dom_lo = valid_lo & ~in->stealee[0];
+		dom_hi = valid_hi & ~in->stealee[1];
+		if (doms_has(valid_lo, valid_hi, prev_dom))
+			doms_add(&dom_lo, &dom_hi, prev_dom);
+		set = cpuc->soft_doms[SOFT_HOME_ALL];
+		set[0] |= dom_lo;
+		set[1] |= dom_hi;
+		if (soft_llc_contains(preferred_lo, preferred_hi, llc)) {
+			set = cpuc->soft_doms[SOFT_HOME_PREFERRED];
+			set[0] |= dom_lo;
+			set[1] |= dom_hi;
+		}
+		if (llc == primary) {
+			set = cpuc->soft_doms[SOFT_HOME_PRIMARY];
+			set[0] |= dom_lo;
+			set[1] |= dom_hi;
 		}
 	}
+	for (i = 0; i < 2; i++)
+		cpuc->soft_doms[SOFT_HOME_OWN_TYPE][i] = cpuc->soft_doms[SOFT_HOME_ALL][i] &
+			(big ? in->big[i] : ~in->big[i]);
 
 	/* IRQ-heavy cores are left to the ordinary fallback after the node search. */
 	bpf_cpumask_or(eligible, cast_mask(ctx->active), cast_mask(ctx->ovrflw));

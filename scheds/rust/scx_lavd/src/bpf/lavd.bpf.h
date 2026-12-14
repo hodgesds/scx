@@ -1104,6 +1104,63 @@ static __always_inline bool soft_affinity_ipc_active(task_ctx *taskc)
 				       bpf_ktime_get_ns() / LAVD_SOFT_EPOCH_NS);
 }
 
+/*
+ * One bit per domain whose idle CPU mask (SOFT_IDLE_CPU) or fully idle core
+ * mask (SOFT_IDLE_CORE) is nonempty, so that soft searches across many
+ * domains probe only those with something idle. Hints, like the masks. Both
+ * summaries share one cacheline, which only domain transitions write.
+ */
+enum {
+	SOFT_IDLE_CPU = 0,
+	SOFT_IDLE_CORE = 2,
+	SOFT_IDLE_WORDS = 8,
+};
+extern u64 soft_idle_doms[SOFT_IDLE_WORDS];
+
+static __always_inline u64 *soft_idle_word(u32 set, u32 dom, u64 *bit)
+{
+	u32 idx;
+
+	if (dom >= LAVD_CPDOM_MAX_NR || set > SOFT_IDLE_CORE)
+		return NULL;
+	idx = set + (dom >> 6);
+	barrier_var(idx);
+	if (idx >= SOFT_IDLE_WORDS)
+		return NULL;
+	*bit = 1ULL << (dom & 63);
+	return &soft_idle_doms[idx];
+}
+
+/* @dom's mask of @set just gained a bit. Test first to spare the cacheline. */
+static __always_inline void soft_idle_doms_mark(u32 set, u32 dom)
+{
+	u64 bit, *word = soft_idle_word(set, dom, &bit);
+
+	if (word && !(READ_ONCE(*word) & bit))
+		__sync_fetch_and_or(word, bit);
+}
+
+/*
+ * @dom's mask of @set may have become empty. A setter that tested the summary
+ * before this clears it set its own mask bit first, so the recheck sees it.
+ */
+static __always_inline void soft_idle_doms_sync(u32 set, u32 dom,
+						 struct bpf_cpumask *mask)
+{
+	u64 bit, *word;
+
+	if (!bpf_cpumask_empty(cast_mask(mask))) {
+		soft_idle_doms_mark(set, dom);
+		return;
+	}
+	word = soft_idle_word(set, dom, &bit);
+	if (!word || !(READ_ONCE(*word) & bit))
+		return;
+	__sync_fetch_and_and(word, ~bit);
+	if (!bpf_cpumask_empty(cast_mask(mask)))
+		__sync_fetch_and_or(word, bit);
+}
+
 int soft_affinity_init(void);
 extern struct bpf_cpumask __kptr *soft_affinity_cpumask;
 extern u32 soft_llc_owner[LAVD_CPDOM_MAX_NR];
