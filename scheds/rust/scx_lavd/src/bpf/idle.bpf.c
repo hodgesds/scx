@@ -333,6 +333,21 @@ static bool warm_cpu_turbulent_for(struct pick_ctx *ctx)
 }
 
 /*
+ * Can @cpu, prev_cpu or its SMT sibling, take the task now? The warm path's
+ * eligibility, without its wait for a busy CPU.
+ */
+static bool soft_warm_cpu_ok(struct pick_ctx *ctx, s32 cpu)
+{
+	struct cpu_ctx *cpuc = get_cpu_ctx_id(cpu);
+
+	return cpuc && bpf_cpumask_test_cpu(cpu, ctx->p->cpus_ptr) &&
+	       (bpf_cpumask_test_cpu(cpu, cast_mask(ctx->active)) ||
+		bpf_cpumask_test_cpu(cpu, cast_mask(ctx->ovrflw))) &&
+	       !(is_turbulent_cpu(cpuc) && is_preemption_vulnerable(ctx)) &&
+	       soft_affinity_cpu_steady(cpu);
+}
+
+/*
  * For preemption-vulnerable tasks, repartition active/overflow masks based
  * on the pre-computed steady_cpumask. Steady (non-turbulent) CPUs become
  * the active set, and turbulent CPUs become the overflow set.
@@ -1092,6 +1107,30 @@ s32 pick_idle_cpu(struct pick_ctx *ctx, bool extend_ovrflw, bool *is_idle)
 			 */
 			set_task_flag(ctx->taskc, LAVD_FLAG_WARM_CPU);
 			goto unlock_out;
+		}
+	}
+
+	/*
+	 * prev_cpu and its SMT sibling share the task's warm L1 and L2. Take
+	 * prev_cpu, then the sibling, while idle and in the home, before
+	 * searching the rest of it.
+	 */
+	if (prefer_home && ctx->prev_cpu >= 0 &&
+	    soft_affinity_cpu_home(ctx->taskc, ctx->prev_cpu)) {
+		u32 prev = ctx->prev_cpu, sib = prev;
+
+		/* The verifier needs the bound on the index it sees. */
+		barrier_var(prev);
+		if (prev < LAVD_CPU_ID_MAX)
+			sib = cpu_sibling[prev];
+		if (soft_warm_cpu_ok(ctx, prev) && claim_idle_cpu(prev))
+			cpu = prev;
+		else if (is_smt_active && sib != prev && sib < nr_cpu_ids &&
+			 soft_warm_cpu_ok(ctx, sib) && claim_idle_cpu(sib))
+			cpu = sib;
+		if (cpu >= 0) {
+			ctx->taskc->soft_pick_reason = LAVD_SOFT_WARM;
+			goto idle_out;
 		}
 	}
 
