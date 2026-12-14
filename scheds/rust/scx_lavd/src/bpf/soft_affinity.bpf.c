@@ -575,29 +575,112 @@ __hidden bool soft_affinity_cpu_home(task_ctx __arg_arena *taskc, s32 cpu)
 				   hi & (1ULL << (cpuc->llc_id - 64));
 }
 
-static s32 pick_home_idle_cpu(s32 prev_cpu, struct bpf_cpumask *mask,
-			      u64 scope)
+_Static_assert(LAVD_CPDOM_MAX_NR <= 128, "domain sets hold two words");
+
+/* Domain sets hold one bit per compute domain ID, in two words. */
+static __always_inline void doms_add(u64 *lo, u64 *hi, u32 dom)
 {
-	s32 cpu;
-	int dom;
+	if (dom < 64)
+		*lo |= 1ULL << dom;
+	else if (dom < 128)
+		*hi |= 1ULL << (dom - 64);
+}
 
-	/* Preserve CPU warmth within a home, with the same SMT preference as LAVD. */
-	if (prev_cpu >= 0 &&
-	    bpf_cpumask_test_cpu(prev_cpu, cast_mask(mask))) {
-		bool usable = true;
+static __always_inline bool doms_has(u64 lo, u64 hi, u32 dom)
+{
+	if (dom < 64)
+		return lo & (1ULL << dom);
+	return dom < 128 && (hi & (1ULL << (dom - 64)));
+}
 
-		if ((scope & SCX_PICK_IDLE_CORE) && is_smt_active) {
-			struct cpu_ctx *prevc = get_cpu_ctx_id(prev_cpu);
-			struct bpf_cpumask *idle = prevc ?
-				MEMBER_VPTR(cpdom_idle_smtmask, [prevc->cpdom_id]) : NULL;
+/* Remove and return the lowest domain ID, or -ENOENT once none is left. */
+static __always_inline int doms_pop(u64 *lo, u64 *hi)
+{
+	int bit = cpumask_next_set_bit(lo);
 
-			usable = idle && bpf_cpumask_test_cpu(prev_cpu, cast_mask(idle));
-		}
-		if (usable && claim_idle_cpu(prev_cpu))
-			return prev_cpu;
+	if (bit >= 0)
+		return bit;
+	bit = cpumask_next_set_bit(hi);
+	return bit >= 0 ? bit + 64 : -ENOENT;
+}
+
+static __always_inline void doms_get(struct cpu_ctx *cpuc, u32 set,
+				     u64 *lo, u64 *hi)
+{
+	/* Keep the check: the verifier cannot always bound @set itself. */
+	barrier_var(set);
+	if (set >= LAVD_SOFT_DOM_SETS) {
+		*lo = *hi = 0;
+		return;
 	}
-	bpf_for(dom, 0, nr_cpdoms) {
-		if (dom >= LAVD_CPDOM_MAX_NR)
+	*lo = cpuc->soft_doms[set][0];
+	*hi = cpuc->soft_doms[set][1];
+}
+
+static __always_inline void doms_put(struct cpu_ctx *cpuc, u32 set, u32 dom)
+{
+	if (set < LAVD_SOFT_DOM_SETS)
+		doms_add(&cpuc->soft_doms[set][0], &cpuc->soft_doms[set][1], dom);
+}
+
+/* Does any domain of @lo and @hi have a CPU in @mask? */
+static __noinline bool doms_intersect(u64 lo, u64 hi, const struct cpumask *mask)
+{
+	int i, dom;
+
+	bpf_for(i, 0, LAVD_CPDOM_MAX_NR) {
+		struct bpf_cpumask *dom_mask;
+
+		dom = doms_pop(&lo, &hi);
+		if (dom < 0)
+			break;
+		dom_mask = MEMBER_VPTR(cpdom_cpumask, [dom]);
+		if (dom_mask && bpf_cpumask_intersects(cast_mask(dom_mask), mask))
+			return true;
+	}
+	return false;
+}
+
+/*
+ * Claim @prev_cpu if it is idle in @mask and the domains @lo and @hi, with
+ * the same SMT preference as LAVD, to preserve its warmth. Out of line, so
+ * that the caller keeps its search state in registers.
+ */
+static __noinline s32 claim_warm_cpu(s32 prev_cpu, struct bpf_cpumask *mask,
+				     u64 scope, u64 lo, u64 hi)
+{
+	struct cpu_ctx *prevc = get_cpu_ctx_id(prev_cpu);
+
+	if (!prevc || !doms_has(lo, hi, prevc->cpdom_id) ||
+	    !bpf_cpumask_test_cpu(prev_cpu, cast_mask(mask)))
+		return -ENOENT;
+	if ((scope & SCX_PICK_IDLE_CORE) && is_smt_active) {
+		struct bpf_cpumask *idle =
+			MEMBER_VPTR(cpdom_idle_smtmask, [prevc->cpdom_id]);
+
+		if (!idle || !bpf_cpumask_test_cpu(prev_cpu, cast_mask(idle)))
+			return -ENOENT;
+	}
+	return claim_idle_cpu(prev_cpu) ? prev_cpu : -ENOENT;
+}
+
+/*
+ * Pick and claim an idle CPU of @mask in the domains @lo and @hi. A domain
+ * holds only its own CPUs, so visiting just these domains confines the pick
+ * to them without building their union.
+ */
+static s32 pick_home_idle_cpu(s32 prev_cpu, struct bpf_cpumask *mask,
+			      u64 scope, u64 lo, u64 hi)
+{
+	s32 cpu = prev_cpu >= 0 ? claim_warm_cpu(prev_cpu, mask, scope, lo, hi) :
+				  -ENOENT;
+	int i, dom;
+
+	if (cpu >= 0)
+		return cpu;
+	bpf_for(i, 0, LAVD_CPDOM_MAX_NR) {
+		dom = doms_pop(&lo, &hi);
+		if (dom < 0)
 			break;
 		cpu = pick_idle_cpu_in(dom, cast_mask(mask), scope);
 		if (cpu >= 0)
@@ -620,33 +703,50 @@ static bool cache_owned_by_other(const struct task_struct *p, u8 llc)
 	return owner && owner != p->tgid;
 }
 
+/* Steady tiers, searched in index order. */
 enum {
-	SOFT_DOMAIN_REMOTE = 1,
-	SOFT_DOMAIN_OTHER_TYPE = 2,
-	SOFT_DOMAIN_BIG = 4,
-	SOFT_DOMAIN_SHARE = 8,
-	SOFT_DOMAIN_AVOID_OWNER = 16,
+	SOFT_TIER_OTHER_TYPE = 1,	/* either core type, after the task's own */
+	SOFT_TIER_REMOTE = 2,		/* another node, after the home node */
+	SOFT_TIER_SHARE = 4,		/* stealee and owned caches, used last */
 };
 
-/* Keep topology branches out of the mask-building loop's verifier state. */
-__noinline bool soft_domain_matches(u32 id, s32 node, u32 tgid, u32 flags)
+/*
+ * Classify each domain once into @cpuc's steady tiers. Out of line, to keep
+ * the topology branches out of the caller's verifier state.
+ */
+static __noinline void soft_steady_tiers(struct cpu_ctx *cpuc, s32 node,
+					 u32 tgid, bool big, bool avoid_owners)
 {
-	struct cpdom_ctx *cpdc = MEMBER_VPTR(cpdom_ctxs, [id]);
-	u32 owner;
+	struct cpdom_ctx *cpdc;
+	int dom;
 
-	if (!cpdc || !cpdc->is_valid ||
-	    ((cpdc->numa_id != node) != !!(flags & SOFT_DOMAIN_REMOTE)))
-		return false;
-	if (!(flags & SOFT_DOMAIN_OTHER_TYPE) &&
-	    cpdc->is_big != !!(flags & SOFT_DOMAIN_BIG))
-		return false;
-	if (!(flags & SOFT_DOMAIN_SHARE) && READ_ONCE(cpdc->is_stealee))
-		return false;
-	owner = cache_owner(cpdc->llc_id);
-	if ((flags & SOFT_DOMAIN_AVOID_OWNER) && !(flags & SOFT_DOMAIN_SHARE) &&
-	    owner && owner != tgid)
-		return false;
-	return true;
+	__builtin_memset(cpuc->soft_doms, 0, sizeof(cpuc->soft_doms));
+	bpf_for(dom, 0, nr_cpdoms) {
+		u64 bit, *word;
+		u32 owner, tier;
+		bool own_type;
+
+		if (dom >= LAVD_CPDOM_MAX_NR)
+			break;
+		cpdc = MEMBER_VPTR(cpdom_ctxs, [dom]);
+		if (!cpdc || !cpdc->is_valid)
+			continue;
+		/* Set t holds this domain's bit at word[2 * t]. */
+		word = &cpuc->soft_doms[0][dom / 64];
+		bit = 1ULL << (dom % 64);
+		tier = cpdc->numa_id == node ? 0 : SOFT_TIER_REMOTE;
+		own_type = cpdc->is_big == big;
+		owner = cache_owner(cpdc->llc_id);
+		if (!READ_ONCE(cpdc->is_stealee) &&
+		    !(avoid_owners && owner && owner != tgid)) {
+			if (own_type)
+				word[2 * tier] |= bit;
+			word[2 * (tier | SOFT_TIER_OTHER_TYPE)] |= bit;
+		}
+		if (own_type)
+			word[2 * (tier | SOFT_TIER_SHARE)] |= bit;
+		word[2 * (tier | SOFT_TIER_SHARE | SOFT_TIER_OTHER_TYPE)] |= bit;
+	}
 }
 
 /* Dispatch needs only these fields, rather than the full picker context. */
@@ -664,61 +764,51 @@ struct soft_capacity_ctx {
 static __noinline s32 pick_steady_capacity(struct soft_capacity_ctx *ctx, s32 node,
 				      bool extend_ovrflw)
 {
-	struct bpf_cpumask *mask = ctx->cpuc_cur->temp_mask;
-	struct bpf_cpumask *eligible = ctx->cpuc_cur->o_mask;
+	struct cpu_ctx *cpuc = ctx->cpuc_cur;
+	struct bpf_cpumask *mask = cpuc->temp_mask;
+	struct bpf_cpumask *eligible = cpuc->o_mask;
 	struct bpf_cpumask *steady = soft_affinity_cpumask;
-	bool big = is_perf_cri(ctx->taskc);
 	bool avoid_owners = soft_affinity_active() &&
 		!soft_affinity_ipc_active(ctx->taskc) && !(ctx->p->flags & PF_KTHREAD);
 	bool allowed = false;
 	s32 cpu;
-	int pass, tier, dom;
+	int pass, tier;
 
 	if (node < 0 || !mask || !eligible || !steady ||
 	    bpf_cpumask_empty(cast_mask(steady)))
 		return -ENOENT;
 	ctx->soft_node_overflow = false;
+	soft_steady_tiers(cpuc, node, ctx->p->tgid, is_perf_cri(ctx->taskc),
+			  avoid_owners);
 	bpf_for(pass, 0, 2) {
 		bool outside = pass != 0;
+		u64 *seen = cpuc->soft_seen;
 
 		if (outside && (!extend_ovrflw || no_ovrflw_extend))
 			break;
+		seen[0] = seen[1] = 0;
 		bpf_cpumask_or(eligible, cast_mask(ctx->active), cast_mask(ctx->ovrflw));
 		bpf_cpumask_and(eligible, cast_mask(eligible), cast_mask(steady));
 		if (outside)
 			bpf_cpumask_xor(eligible, cast_mask(steady), cast_mask(eligible));
-		bpf_for(tier, 0, 8) {
-			bool remote = (tier % 4) >= 2;
-			bool other_type = tier % 2;
-			bool share_owned = tier >= 4;
-			u32 flags = (remote ? SOFT_DOMAIN_REMOTE : 0) |
-				(other_type ? SOFT_DOMAIN_OTHER_TYPE : 0) |
-				(big ? SOFT_DOMAIN_BIG : 0) |
-				(share_owned ? SOFT_DOMAIN_SHARE : 0) |
-				(avoid_owners ? SOFT_DOMAIN_AVOID_OWNER : 0);
+		bpf_cpumask_and(mask, cast_mask(eligible), ctx->p->cpus_ptr);
+		bpf_for(tier, 0, LAVD_SOFT_DOM_SETS) {
+			u64 lo, hi;
 
-			if (!avoid_owners && share_owned)
+			if (!avoid_owners && (tier & SOFT_TIER_SHARE))
 				break;
-			bpf_cpumask_clear(mask);
-			bpf_for(dom, 0, nr_cpdoms) {
-				struct bpf_cpumask *dom_mask;
-
-				if (dom >= LAVD_CPDOM_MAX_NR)
-					break;
-				if (!soft_domain_matches(dom, node, ctx->p->tgid, flags))
-					continue;
-				dom_mask = MEMBER_VPTR(cpdom_cpumask, [dom]);
-				if (dom_mask)
-					bpf_cpumask_or(mask, cast_mask(mask), cast_mask(dom_mask));
-			}
-			bpf_cpumask_and(mask, cast_mask(mask), cast_mask(eligible));
-			bpf_cpumask_and(mask, cast_mask(mask), ctx->p->cpus_ptr);
-			if (bpf_cpumask_empty(cast_mask(mask)))
+			/* Earlier tiers searched their domains with this mask already. */
+			doms_get(cpuc, tier, &lo, &hi);
+			lo &= ~seen[0];
+			hi &= ~seen[1];
+			if (!(lo | hi))
 				continue;
-			allowed = true;
-			cpu = pick_home_idle_cpu(ctx->prev_cpu, mask, SCX_PICK_IDLE_CORE);
+			seen[0] |= lo;
+			seen[1] |= hi;
+			cpu = pick_home_idle_cpu(ctx->prev_cpu, mask, SCX_PICK_IDLE_CORE,
+						 lo, hi);
 			if (cpu < 0)
-				cpu = pick_home_idle_cpu(ctx->prev_cpu, mask, 0);
+				cpu = pick_home_idle_cpu(ctx->prev_cpu, mask, 0, lo, hi);
 			if (cpu >= 0) {
 				ctx->soft_node_overflow = outside;
 				if (outside)
@@ -726,6 +816,7 @@ static __noinline s32 pick_steady_capacity(struct soft_capacity_ctx *ctx, s32 no
 				return cpu;
 			}
 		}
+		allowed = allowed || doms_intersect(seen[0], seen[1], cast_mask(mask));
 	}
 	return allowed ? -EBUSY : -EACCES;
 }
@@ -932,100 +1023,144 @@ __hidden void soft_affinity_sample(task_ctx __arg_arena *taskc,
 	sample->preferred_llcs[1] = preferred_hi;
 }
 
+/* Sets of soft_affinity_pick()'s domain scratch; the LLC sets nest. */
+enum {
+	SOFT_HOME_PRIMARY,	/* the primary LLC */
+	SOFT_HOME_PREFERRED,	/* the preferred LLCs */
+	SOFT_HOME_ALL,		/* every home LLC */
+	SOFT_HOME_OWN_TYPE,	/* domains of the task's core type */
+};
+
+/*
+ * If no home CPU is idle, anchor the regular picker to the first nonempty
+ * tier of the home search, preferring its steady CPUs.
+ */
+static s32 soft_home_anchor(struct cpu_ctx *cpuc, s32 prev_cpu,
+			    struct bpf_cpumask *home,
+			    struct bpf_cpumask *eligible,
+			    struct bpf_cpumask *steady)
+{
+	u64 lo, hi, type_lo, type_hi;
+	int tier, i, dom;
+	s32 cpu;
+
+	doms_get(cpuc, SOFT_HOME_OWN_TYPE, &type_lo, &type_hi);
+	bpf_for(tier, 0, 2 * (SOFT_HOME_ALL + 1)) {
+		bool other_type = tier > SOFT_HOME_ALL;
+
+		doms_get(cpuc, other_type ? tier - SOFT_HOME_ALL - 1 : tier, &lo, &hi);
+		if (!other_type) {
+			lo &= type_lo;
+			hi &= type_hi;
+		}
+		if (!(lo | hi))
+			continue;
+		bpf_cpumask_clear(home);
+		bpf_for(i, 0, LAVD_CPDOM_MAX_NR) {
+			struct bpf_cpumask *dom_mask;
+
+			dom = doms_pop(&lo, &hi);
+			if (dom < 0)
+				break;
+			dom_mask = MEMBER_VPTR(cpdom_cpumask, [dom]);
+			if (dom_mask)
+				bpf_cpumask_or(home, cast_mask(home), cast_mask(dom_mask));
+		}
+		bpf_cpumask_and(home, cast_mask(home),
+				bpf_cpumask_intersects(cast_mask(home), cast_mask(steady)) ?
+				cast_mask(steady) : cast_mask(eligible));
+		if (prev_cpu >= 0 && bpf_cpumask_test_cpu(prev_cpu, cast_mask(home)))
+			return prev_cpu;
+		cpu = bpf_cpumask_any_distribute(cast_mask(home));
+		if (cpu >= 0 && cpu < nr_cpu_ids)
+			return cpu;
+	}
+	return -ENOENT;
+}
+
 __hidden s32 soft_affinity_pick(struct pick_ctx *ctx, s64 *home_cpu)
 {
 	struct bpf_cpumask *home, *eligible, *scratch, *steady;
+	struct cpu_ctx *cpuc = ctx->cpuc_cur;
 	struct cpdom_ctx *cpdc;
 	struct cpu_ctx *prevc = get_cpu_ctx_id(ctx->prev_cpu);
-	u64 lo, hi, preferred_lo, preferred_hi, primary_lo, primary_hi;
+	u64 lo, hi, preferred_lo, preferred_hi;
 	u32 primary;
 	bool big;
 	s32 cpu;
 	int attempt, dom;
 
-	if (ctx->taskc->home_numa_id < 0 || !ctx->cpuc_cur)
+	if (ctx->taskc->home_numa_id < 0 || !cpuc)
 		return -ENOENT;
 	/* The regular picker initializes these masks after the home search. */
-	home = ctx->cpuc_cur->a_mask;
-	eligible = ctx->cpuc_cur->o_mask;
-	scratch = ctx->cpuc_cur->temp_mask;
+	home = cpuc->a_mask;
+	eligible = cpuc->o_mask;
+	scratch = cpuc->temp_mask;
 	steady = soft_affinity_cpumask;
 	if (!home || !eligible || !scratch || !steady)
 		return -ENOENT;
 	home_llcs(ctx->taskc, &lo, &hi);
 	primary = task_llcs(ctx->taskc, lo, hi, &preferred_lo, &preferred_hi);
-	primary_lo = primary < 64 ? 1ULL << primary : 0;
-	primary_hi = primary >= 64 && primary < 128 ? 1ULL << (primary - 64) : 0;
 	big = is_perf_cri(ctx->taskc);
+
+	/* Classify the usable home domains once, rather than once per attempt. */
+	__builtin_memset(cpuc->soft_doms, 0, sizeof(cpuc->soft_doms));
+	bpf_for(dom, 0, nr_cpdoms) {
+		u8 llc;
+
+		if (dom >= LAVD_CPDOM_MAX_NR)
+			break;
+		cpdc = MEMBER_VPTR(cpdom_ctxs, [dom]);
+		if (!cpdc || !cpdc->is_valid ||
+		    (READ_ONCE(cpdc->is_stealee) &&
+		     (!prevc || prevc->cpdom_id != dom)) ||
+		    (!(ctx->p->flags & PF_KTHREAD) &&
+		     cache_owned_by_other(ctx->p, cpdc->llc_id)))
+			continue;
+		llc = cpdc->llc_id;
+		if (!soft_llc_contains(lo, hi, llc))
+			continue;
+		doms_put(cpuc, SOFT_HOME_ALL, dom);
+		if (soft_llc_contains(preferred_lo, preferred_hi, llc))
+			doms_put(cpuc, SOFT_HOME_PREFERRED, dom);
+		if (llc == primary)
+			doms_put(cpuc, SOFT_HOME_PRIMARY, dom);
+		if (cpdc->is_big == big)
+			doms_put(cpuc, SOFT_HOME_OWN_TYPE, dom);
+	}
+
 	/* IRQ-heavy cores are left to the ordinary fallback after the node search. */
-	bpf_for(attempt, 0, 12)
-	{
+	bpf_cpumask_or(eligible, cast_mask(ctx->active), cast_mask(ctx->ovrflw));
+	bpf_cpumask_and(eligible, cast_mask(eligible), ctx->p->cpus_ptr);
+	bpf_cpumask_and(scratch, cast_mask(eligible), cast_mask(steady));
+
+	/*
+	 * Search the primary, preferred and home LLCs in turn for an idle core,
+	 * then for any idle CPU, first on the task's core type and then on the
+	 * other. Each attempt searches only the domains that the attempts
+	 * before it with the same scope have not.
+	 */
+	bpf_for(attempt, 0, 12) {
 		bool other_type = attempt >= 6;
 		u64 scope = attempt % 6 < 3 ? SCX_PICK_IDLE_CORE : 0;
 		u32 preference = attempt % 3;
-		u64 search_lo = lo, search_hi = hi;
+		u64 inner_lo = 0, inner_hi = 0, type_lo, type_hi;
 
-		if (!preference) {
-			search_lo = primary_lo;
-			search_hi = primary_hi;
-		} else if (preference == 1) {
-			if (preferred_lo == primary_lo && preferred_hi == primary_hi)
-				continue;
-			search_lo = preferred_lo;
-			search_hi = preferred_hi;
-		} else if (lo == preferred_lo && hi == preferred_hi) {
+		doms_get(cpuc, preference, &lo, &hi);
+		if (preference)
+			doms_get(cpuc, preference - 1, &inner_lo, &inner_hi);
+		doms_get(cpuc, SOFT_HOME_OWN_TYPE, &type_lo, &type_hi);
+		lo &= ~inner_lo & (other_type ? ~type_lo : type_lo);
+		hi &= ~inner_hi & (other_type ? ~type_hi : type_hi);
+		if (!(lo | hi))
 			continue;
-		}
-
-		bpf_cpumask_clear(home);
-		bpf_for(dom, 0, nr_cpdoms)
-		{
-			struct bpf_cpumask *mask;
-			u8 llc;
-
-			if (dom >= LAVD_CPDOM_MAX_NR)
-				break;
-			cpdc = MEMBER_VPTR(cpdom_ctxs, [dom]);
-			mask = MEMBER_VPTR(cpdom_cpumask, [dom]);
-			if (!cpdc || !mask || !cpdc->is_valid ||
-			    (READ_ONCE(cpdc->is_stealee) &&
-			     (!prevc || prevc->cpdom_id != dom)) ||
-			    (!(ctx->p->flags & PF_KTHREAD) &&
-			     cache_owned_by_other(ctx->p, cpdc->llc_id)) ||
-			    (!other_type && cpdc->is_big != big))
-				continue;
-			llc = cpdc->llc_id;
-			if (llc < 64 ? !(search_lo & (1ULL << llc)) :
-				       !(search_hi & (1ULL << (llc - 64))))
-				continue;
-			bpf_cpumask_or(home, cast_mask(home), cast_mask(mask));
-		}
-		bpf_cpumask_and(home, cast_mask(home), ctx->p->cpus_ptr);
-		bpf_cpumask_or(eligible, cast_mask(ctx->active),
-			       cast_mask(ctx->ovrflw));
-		bpf_cpumask_and(eligible, cast_mask(eligible), cast_mask(home));
-
-		bpf_cpumask_and(scratch, cast_mask(eligible), cast_mask(steady));
-
-		/* Keep the first nonempty tier as the anchor if every idle search fails. */
-		if (*home_cpu < 0) {
-			const struct cpumask *anchor = bpf_cpumask_empty(cast_mask(scratch)) ?
-						      cast_mask(eligible) : cast_mask(scratch);
-
-			if (ctx->prev_cpu >= 0 && bpf_cpumask_test_cpu(ctx->prev_cpu, anchor))
-				*home_cpu = ctx->prev_cpu;
-			else {
-				cpu = bpf_cpumask_any_distribute(anchor);
-				if (cpu >= 0 && cpu < nr_cpu_ids)
-					*home_cpu = cpu;
-			}
-		}
-
-		/* Search the whole home for idle cores before sharing an SMT core. */
-		cpu = pick_home_idle_cpu(ctx->prev_cpu, scratch, scope);
+		cpu = pick_home_idle_cpu(ctx->prev_cpu, scratch, scope, lo, hi);
 		if (cpu >= 0)
 			return cpu;
 	}
+	if (*home_cpu < 0)
+		*home_cpu = soft_home_anchor(cpuc, ctx->prev_cpu, home, eligible,
+					     scratch);
 	return -ENOENT;
 }
 

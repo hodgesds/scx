@@ -137,6 +137,8 @@ enum consts_internal {
 	LAVD_LB_NEAR_DIST		= 1,	/* force stealing scans only the nearest distance */
 	LAVD_FORCE_STEAL_BACKOFF_NS	= 1000000ULL,	/* 1 ms */
 
+	LAVD_SOFT_DOM_SETS		= 8,	/* soft-affinity domain sets per CPU */
+
 	LAVD_FUTEX_OP_INVALID		= -1,
 };
 
@@ -612,6 +614,14 @@ struct cpu_ctx {
 	u64	qload_invr __attribute__((aligned(CACHELINE_SIZE)));
 	u64	qload_svc_invr;		/* queued service time: sum of avg_runtime_invr,
 					   same write pattern as qload_invr above */
+
+	/*
+	 * Soft-affinity scratch: sets of compute domains, one bit per domain
+	 * ID. Only this CPU uses it, within a single CPU pick. It is kept off
+	 * the stack, which the pick paths have almost used up.
+	 */
+	u64	soft_doms[LAVD_SOFT_DOM_SETS][2] __attribute__((aligned(CACHELINE_SIZE)));
+	u64	soft_seen[2];	/* domains searched so far */
 } __attribute__((aligned(CACHELINE_SIZE)));
 
 extern const volatile u64	nr_llcs;	/* number of LLC domains */
