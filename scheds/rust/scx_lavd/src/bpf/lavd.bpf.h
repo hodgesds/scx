@@ -221,6 +221,11 @@ struct task_ctx {
 	 * Used to calculate avg_svc_time_iwgt.
 	 */
 	u64	svc_time_iwgt;
+	/*
+	 * Runtime not yet learned into llc_history. Only the task's CPU touches
+	 * it, unlike llc_history, which wakers on other CPUs update.
+	 */
+	u64	soft_pending_runtime;
 
 	/* --- cacheline 2 boundary (128 bytes): enqueue/wakeup hot --- */
 	/*
@@ -1093,6 +1098,7 @@ static __always_inline bool soft_affinity_ipc_active(task_ctx *taskc)
 int soft_affinity_init(void);
 extern struct bpf_cpumask __kptr *soft_affinity_cpumask;
 extern u32 soft_llc_owner[LAVD_CPDOM_MAX_NR];
+void soft_affinity_init_cpdom(u32 cpdom_id, u32 llc_id);
 void soft_affinity_update_cpu(struct cpu_ctx *cpuc);
 bool soft_affinity_cpu_steady(s32 cpu);
 bool soft_affinity_allow_pick(struct pick_ctx *ctx);

@@ -59,7 +59,7 @@ static __attribute__((always_inline)) inline u32 soft_ipc_deadline(u32 epoch)
 struct soft_llc_state {
 	u64 scored;
 	u64 preferred_llcs[2];
-	u64 pending_runtime;
+	u64 __reserved;	/* keeps the history one cache line */
 	u32 seed;
 	u32 epoch;
 	u32 lock;

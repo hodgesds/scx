@@ -14,6 +14,17 @@ const volatile u8 soft_affinity_slots;
 private(LAVD_SOFT) struct bpf_cpumask __kptr *soft_affinity_cpumask;
 /* Advisory physical-cache owners, mirrored onto their virtual LLCs. */
 u32 soft_llc_owner[LAVD_CPDOM_MAX_NR];
+/* Valid domains of each LLC, one bit per domain ID. */
+static u64 soft_llc_doms[LAVD_CPDOM_MAX_NR][2];
+
+enum {
+	/*
+	 * Learn LLC preferences from batches of at least this much runtime.
+	 * Preferences change over many slices, and each update rewrites
+	 * llc_history, which wakers on other CPUs also write.
+	 */
+	LAVD_SOFT_LEARN_NS	= 1ULL * NSEC_PER_MSEC,
+};
 
 _Static_assert(LAVD_SOFT_LLC_WORDS == 2, "home snapshots require two LLC words");
 _Static_assert(LAVD_SOFT_CPU_SCALE == LAVD_SCALE, "CPU capacity units must match");
@@ -281,7 +292,7 @@ __hidden void soft_affinity_init_task(struct task_struct *p,
 	WRITE_ONCE(history->scored, 0);
 	WRITE_ONCE(history->preferred_llcs[0], 0);
 	WRITE_ONCE(history->preferred_llcs[1], 0);
-	WRITE_ONCE(history->pending_runtime, 0);
+	WRITE_ONCE(taskc->soft_pending_runtime, 0);
 	/* A probe read converts the pointer to a scalar the verifier can hash. */
 	history->seed = bpf_probe_read_kernel(&address, sizeof(address), &identity) ?
 			bpf_get_prandom_u32() : soft_llc_hash(address);
@@ -389,8 +400,8 @@ __hidden void soft_affinity_account(task_ctx __arg_arena *taskc, u64 runtime,
 	if (runtime) {
 		if (group && llc < LAVD_CPDOM_MAX_NR)
 			__sync_fetch_and_add(&group->runtime_by_llc[llc], runtime);
-		if (!soft_affinity_ipc_active(taskc))
-			__sync_fetch_and_add(&taskc->llc_history.pending_runtime, runtime);
+		/* Only the task's CPU accounts and learns, under its rq lock. */
+		taskc->soft_pending_runtime += runtime;
 	}
 	bpf_rcu_read_unlock();
 }
@@ -401,14 +412,21 @@ __hidden void soft_affinity_learn(task_ctx __arg_arena *taskc,
 	struct soft_llc_state __arena *history = &taskc->llc_history;
 	u64 home_lo, home_hi;
 	u64 runtime;
-	u32 epoch = bpf_ktime_get_ns() / LAVD_SOFT_EPOCH_NS;
+	u32 epoch;
 
-	if (soft_ipc_active(READ_ONCE(taskc->soft_ipc_until), epoch))
+	runtime = taskc->soft_pending_runtime;
+	if (runtime < LAVD_SOFT_LEARN_NS)
 		return;
+	epoch = bpf_ktime_get_ns() / LAVD_SOFT_EPOCH_NS;
+	/* Runtime while the task talks to another process is not learned. */
+	if (soft_ipc_active(READ_ONCE(taskc->soft_ipc_until), epoch)) {
+		WRITE_ONCE(taskc->soft_pending_runtime, 0);
+		return;
+	}
 	bpf_rcu_read_lock();
 	home_llcs(taskc, &home_lo, &home_hi);
 	if (history_try_lock(history)) {
-		runtime = __sync_lock_test_and_set(&history->pending_runtime, 0);
+		WRITE_ONCE(taskc->soft_pending_runtime, 0);
 		if (history->preferred == LAVD_SOFT_LLC_UNSET)
 			history_refresh(history, home_lo, home_hi);
 		soft_llc_runtime(history, cpuc->llc_id, runtime, epoch);
@@ -584,6 +602,14 @@ static __always_inline void doms_add(u64 *lo, u64 *hi, u32 dom)
 		*lo |= 1ULL << dom;
 	else if (dom < 128)
 		*hi |= 1ULL << (dom - 64);
+}
+
+__hidden void soft_affinity_init_cpdom(u32 cpdom_id, u32 llc_id)
+{
+	u64 *doms = MEMBER_VPTR(soft_llc_doms, [llc_id][0]);
+
+	if (doms)
+		doms_add(&doms[0], &doms[1], cpdom_id);
 }
 
 static __always_inline bool doms_has(u64 lo, u64 hi, u32 dom)
@@ -1088,7 +1114,7 @@ __hidden s32 soft_affinity_pick(struct pick_ctx *ctx, s64 *home_cpu)
 	u32 primary;
 	bool big;
 	s32 cpu;
-	int attempt, dom;
+	int attempt, dom, i, j;
 
 	if (ctx->taskc->home_numa_id < 0 || !cpuc)
 		return -ENOENT;
@@ -1103,30 +1129,40 @@ __hidden s32 soft_affinity_pick(struct pick_ctx *ctx, s64 *home_cpu)
 	primary = task_llcs(ctx->taskc, lo, hi, &preferred_lo, &preferred_hi);
 	big = is_perf_cri(ctx->taskc);
 
-	/* Classify the usable home domains once, rather than once per attempt. */
+	/*
+	 * Classify the usable domains of the home LLCs once, rather than every
+	 * domain once per attempt. LLC sets use the domain-set layout.
+	 */
 	__builtin_memset(cpuc->soft_doms, 0, sizeof(cpuc->soft_doms));
-	bpf_for(dom, 0, nr_cpdoms) {
-		u8 llc;
+	bpf_for(i, 0, LAVD_CPDOM_MAX_NR) {
+		int llc = doms_pop(&lo, &hi);
+		u64 *llc_doms, dom_lo, dom_hi;
 
-		if (dom >= LAVD_CPDOM_MAX_NR)
+		if (llc < 0)
 			break;
-		cpdc = MEMBER_VPTR(cpdom_ctxs, [dom]);
-		if (!cpdc || !cpdc->is_valid ||
-		    (READ_ONCE(cpdc->is_stealee) &&
-		     (!prevc || prevc->cpdom_id != dom)) ||
-		    (!(ctx->p->flags & PF_KTHREAD) &&
-		     cache_owned_by_other(ctx->p, cpdc->llc_id)))
+		llc_doms = MEMBER_VPTR(soft_llc_doms, [llc][0]);
+		if (!llc_doms ||
+		    (!(ctx->p->flags & PF_KTHREAD) && cache_owned_by_other(ctx->p, llc)))
 			continue;
-		llc = cpdc->llc_id;
-		if (!soft_llc_contains(lo, hi, llc))
-			continue;
-		doms_put(cpuc, SOFT_HOME_ALL, dom);
-		if (soft_llc_contains(preferred_lo, preferred_hi, llc))
-			doms_put(cpuc, SOFT_HOME_PREFERRED, dom);
-		if (llc == primary)
-			doms_put(cpuc, SOFT_HOME_PRIMARY, dom);
-		if (cpdc->is_big == big)
-			doms_put(cpuc, SOFT_HOME_OWN_TYPE, dom);
+		dom_lo = llc_doms[0];
+		dom_hi = llc_doms[1];
+		bpf_for(j, 0, LAVD_CPDOM_MAX_NR) {
+			dom = doms_pop(&dom_lo, &dom_hi);
+			if (dom < 0)
+				break;
+			cpdc = MEMBER_VPTR(cpdom_ctxs, [dom]);
+			if (!cpdc || !cpdc->is_valid ||
+			    (READ_ONCE(cpdc->is_stealee) &&
+			     (!prevc || prevc->cpdom_id != dom)))
+				continue;
+			doms_put(cpuc, SOFT_HOME_ALL, dom);
+			if (soft_llc_contains(preferred_lo, preferred_hi, llc))
+				doms_put(cpuc, SOFT_HOME_PREFERRED, dom);
+			if (llc == primary)
+				doms_put(cpuc, SOFT_HOME_PRIMARY, dom);
+			if (cpdc->is_big == big)
+				doms_put(cpuc, SOFT_HOME_OWN_TYPE, dom);
+		}
 	}
 
 	/* IRQ-heavy cores are left to the ordinary fallback after the node search. */

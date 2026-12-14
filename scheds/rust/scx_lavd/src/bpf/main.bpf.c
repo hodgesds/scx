@@ -2925,6 +2925,8 @@ static s32 init_per_cpu_ctx(u64 now)
 		bpf_cpumask_copy(cd_idle_cpumask, cast_mask(cd_cpumask));
 		if (is_smt_active)
 			bpf_cpumask_copy(cd_idle_smtmask, cast_mask(cd_cpumask));
+		if (enable_soft_partitioning)
+			soft_affinity_init_cpdom(cpdom_id, cpdomc->llc_id);
 	}
 
 	/*
