@@ -141,10 +141,12 @@ enum consts_internal {
 	/*
 	 * Soft affinity batches per-task runtime: llc_history learns from at
 	 * least this much, and group runtime, which userspace reads once per
-	 * planner interval, is credited in batches of about this much.
+	 * planner interval, is credited in batches of about this much. Both
+	 * exceed the 1 ms tick, so a running task does not lock its history
+	 * or write its group's shared counters at every tick.
 	 */
-	LAVD_SOFT_LEARN_NS		= (1ULL * NSEC_PER_MSEC),
-	LAVD_SOFT_ACC_FLUSH_NS		= (1ULL * NSEC_PER_MSEC),
+	LAVD_SOFT_LEARN_NS		= (4ULL * NSEC_PER_MSEC),
+	LAVD_SOFT_ACC_FLUSH_NS		= (8ULL * NSEC_PER_MSEC),
 
 	LAVD_FUTEX_OP_INVALID		= -1,
 };
