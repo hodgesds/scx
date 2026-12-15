@@ -16,6 +16,10 @@ private(LAVD_SOFT) struct bpf_cpumask __kptr *soft_affinity_cpumask;
 u32 soft_llc_owner[LAVD_CPDOM_MAX_NR];
 /* Valid domains of each LLC, one bit per domain ID. */
 static u64 soft_llc_doms[LAVD_CPDOM_MAX_NR][2];
+/* Each LLC's physical L3 as userspace numbers it, for the primary search tier. */
+const volatile u8 soft_llc_l3[LAVD_CPDOM_MAX_NR];
+/* LLCs of each such L3, one bit per LLC ID. */
+static u64 soft_l3_llcs[LAVD_CPDOM_MAX_NR][2];
 u64 soft_idle_doms[SOFT_IDLE_WORDS] __attribute__((aligned(CACHELINE_SIZE)));
 
 
@@ -635,9 +639,14 @@ static void soft_idle_doms_resync(u32 dom)
 __hidden void soft_affinity_init_cpdom(u32 cpdom_id, u32 llc_id)
 {
 	u64 *doms = MEMBER_VPTR(soft_llc_doms, [llc_id][0]);
+	u32 l3;
 
 	if (doms)
 		doms_add(&doms[0], &doms[1], cpdom_id);
+	if (llc_id < LAVD_CPDOM_MAX_NR) {
+		l3 = soft_llc_l3[llc_id] & (LAVD_CPDOM_MAX_NR - 1);
+		doms_add(&soft_l3_llcs[l3][0], &soft_l3_llcs[l3][1], llc_id);
+	}
 	soft_idle_doms_resync(cpdom_id);
 }
 
@@ -1226,7 +1235,7 @@ __hidden void soft_affinity_sample(task_ctx __arg_arena *taskc,
 
 /* Sets of soft_affinity_pick()'s domain scratch; the LLC sets nest. */
 enum {
-	SOFT_HOME_PRIMARY,	/* the primary LLC */
+	SOFT_HOME_PRIMARY,	/* the primary LLC, or its whole L3 */
 	SOFT_HOME_PREFERRED,	/* the preferred LLCs */
 	SOFT_HOME_ALL,		/* every home LLC */
 	SOFT_HOME_OWN_TYPE,	/* domains of the task's core type */
@@ -1284,7 +1293,7 @@ __hidden s32 soft_affinity_pick(struct pick_ctx *ctx, s64 *home_cpu)
 	struct bpf_cpumask *home, *eligible, *scratch, *steady;
 	struct cpu_ctx *cpuc = ctx->cpuc_cur;
 	struct soft_tier_inputs *in;
-	u64 lo, hi, preferred_lo, preferred_hi;
+	u64 lo, hi, preferred_lo, preferred_hi, l3_lo = 0, l3_hi = 0;
 	u32 primary, gen, prev_dom;
 	bool big, prev_tried = ctx->prev_cpu < 0;
 	s32 cpu;
@@ -1307,6 +1316,12 @@ __hidden s32 soft_affinity_pick(struct pick_ctx *ctx, s64 *home_cpu)
 	prev_dom = cpu_cpdom_of(ctx->prev_cpu);
 	home_llcs(ctx->taskc, &lo, &hi);
 	primary = task_llcs(ctx->taskc, lo, hi, &preferred_lo, &preferred_hi);
+	if (primary < LAVD_CPDOM_MAX_NR) {
+		u32 l3 = soft_llc_l3[primary] & (LAVD_CPDOM_MAX_NR - 1);
+
+		l3_lo = soft_l3_llcs[l3][0];
+		l3_hi = soft_l3_llcs[l3][1];
+	}
 	big = is_perf_cri(ctx->taskc);
 
 	/*
@@ -1335,13 +1350,15 @@ __hidden s32 soft_affinity_pick(struct pick_ctx *ctx, s64 *home_cpu)
 		set = cpuc->soft_doms[SOFT_HOME_ALL];
 		set[0] |= dom_lo;
 		set[1] |= dom_hi;
-		if (soft_llc_contains(preferred_lo, preferred_hi, llc)) {
-			set = cpuc->soft_doms[SOFT_HOME_PREFERRED];
+		/* The primary tier is the primary LLC's L3, within the preferred tier. */
+		if (soft_llc_contains(l3_lo, l3_hi, llc)) {
+			set = cpuc->soft_doms[SOFT_HOME_PRIMARY];
 			set[0] |= dom_lo;
 			set[1] |= dom_hi;
 		}
-		if (llc == primary) {
-			set = cpuc->soft_doms[SOFT_HOME_PRIMARY];
+		if (soft_llc_contains(l3_lo, l3_hi, llc) ||
+		    soft_llc_contains(preferred_lo, preferred_hi, llc)) {
+			set = cpuc->soft_doms[SOFT_HOME_PREFERRED];
 			set[0] |= dom_lo;
 			set[1] |= dom_hi;
 		}
