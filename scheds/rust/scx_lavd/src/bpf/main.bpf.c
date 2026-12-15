@@ -741,7 +741,7 @@ static __always_inline void account_queued_load(task_ctx *taskc,
 {
 	struct cpdom_ctx *cpdomc;
 
-	if (cpdom_id >= LAVD_CPDOM_MAX_NR)
+	if (queued_load_unused() || cpdom_id >= LAVD_CPDOM_MAX_NR)
 		return;
 
 	/*
@@ -771,8 +771,11 @@ static __always_inline void account_queued_load(task_ctx *taskc,
 static __always_inline void unaccount_queued_load(task_ctx *taskc)
 {
 	struct cpdom_ctx *cpdomc;
-	u8 cpdom_id = READ_ONCE(taskc->queued_in_cpdom_id);
+	u8 cpdom_id;
 
+	if (queued_load_unused())
+		return;
+	cpdom_id = READ_ONCE(taskc->queued_in_cpdom_id);
 	if (cpdom_id >= LAVD_CPDOM_MAX_NR)
 		return;
 
@@ -793,7 +796,7 @@ static __always_inline void account_queued_load_pcpu(task_ctx *taskc,
 	u32 load;
 	u64 svc;
 
-	if (primary_cpu < 0 || primary_cpu >= LAVD_CPU_ID_MAX)
+	if (queued_load_unused() || primary_cpu < 0 || primary_cpu >= LAVD_CPU_ID_MAX)
 		return;
 
 	if (READ_ONCE(taskc->queued_on_cpu_id) >= 0)
@@ -814,8 +817,11 @@ static __always_inline void account_queued_load_pcpu(task_ctx *taskc,
 static __always_inline void unaccount_queued_load_pcpu(task_ctx *taskc)
 {
 	struct cpu_ctx *cpuc;
-	s16 primary_cpu = READ_ONCE(taskc->queued_on_cpu_id);
+	s16 primary_cpu;
 
+	if (queued_load_unused())
+		return;
+	primary_cpu = READ_ONCE(taskc->queued_on_cpu_id);
 	if (primary_cpu < 0)
 		return;
 

@@ -128,7 +128,8 @@ classify_cpdom(struct cpdom_ctx *cpdomc, u64 total_load_invr,
 	    cpdomc->load_invr >= stealee_threshold) {
 		u64 stealee_budget_invr = 0;
 
-		if (cpdomc->qload_invr == 0)
+		if (queued_load_unused() ? !cpdomc->nr_queued_task :
+					   !cpdomc->qload_invr)
 			goto reset_role;
 
 		if (cpdomc->load_invr > fair_share_invr)

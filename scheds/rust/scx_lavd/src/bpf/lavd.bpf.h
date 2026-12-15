@@ -805,6 +805,21 @@ extern volatile u64		powersave_mode_ns;
 extern const volatile bool	per_cpu_dsq;
 extern const volatile u64	pinned_slice_ns;
 extern const volatile u64	xmig_min_gain_ns;
+extern const volatile u8	no_fast_lb;
+
+extern const volatile bool	enable_soft_partitioning;
+
+/*
+ * The queued-load sums (qload_invr, qload_svc_invr) feed the fast balancer
+ * and completion-time migration. With --no-fast-lb the balancer counts
+ * queued tasks instead, and xmig_min_gain_ns is zero on homogeneous
+ * machines, so nothing reads them and soft partitioning, which spends the
+ * per-switch budget elsewhere, skips their atomics.
+ */
+static __always_inline bool queued_load_unused(void)
+{
+	return enable_soft_partitioning && no_fast_lb && !xmig_min_gain_ns;
+}
 extern const volatile u8	no_ovrflw_extend;
 
 extern volatile bool		reinit_cpumask_for_performance;
