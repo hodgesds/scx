@@ -68,15 +68,21 @@ __hidden
 void set_cpu_idle_state(struct cpu_ctx *cpuc, s32 cpu)
 {
 	struct bpf_cpumask *i_mask, *is_mask, *online_mask;
-	u64 cpdom_id = cpuc->cpdom_id;
+	u64 cpdom_id = enable_soft_partitioning ? cpu_cpdom_of(cpu) : cpuc->cpdom_id;
+	bool mark;
 	u32 sib;
 
 	i_mask = MEMBER_VPTR(cpdom_idle_cpumask, [cpdom_id]);
 	if (!i_mask)
 		return;
 
+	/*
+	 * A nonempty mask already has its summary bit. A racing clear can
+	 * leave it unset; the per-interval resync repairs that.
+	 */
+	mark = enable_soft_partitioning && bpf_cpumask_empty(cast_mask(i_mask));
 	idle_mask_set(cpu, i_mask);
-	if (enable_soft_partitioning)
+	if (mark)
 		soft_idle_doms_mark(SOFT_IDLE_CPU, cpdom_id);
 
 	if (!is_smt_active)
@@ -92,10 +98,11 @@ void set_cpu_idle_state(struct cpu_ctx *cpuc, s32 cpu)
 	 * is a core on its own. Like per-core DSQs, it pairs up to two threads.
 	 */
 	sib = cpu_sibling[cpu];
+	mark = enable_soft_partitioning && bpf_cpumask_empty(cast_mask(is_mask));
 	if (sib >= nr_cpu_ids ||
 	    !bpf_cpumask_test_cpu(sib, cast_mask(online_mask))) {
 		idle_mask_set(cpu, is_mask);
-		if (enable_soft_partitioning)
+		if (mark)
 			soft_idle_doms_mark(SOFT_IDLE_CORE, cpdom_id);
 		return;
 	}
@@ -107,7 +114,7 @@ void set_cpu_idle_state(struct cpu_ctx *cpuc, s32 cpu)
 	if (bpf_cpumask_test_cpu(sib, cast_mask(i_mask))) {
 		idle_mask_set(cpu, is_mask);
 		idle_mask_set(sib, is_mask);
-		if (enable_soft_partitioning)
+		if (mark)
 			soft_idle_doms_mark(SOFT_IDLE_CORE, cpdom_id);
 	}
 }
@@ -122,7 +129,7 @@ __hidden
 bool clear_cpu_idle_state(struct cpu_ctx *cpuc, s32 cpu)
 {
 	struct bpf_cpumask *i_mask, *is_mask = NULL, *online_mask;
-	u64 cpdom_id = cpuc->cpdom_id;
+	u64 cpdom_id = enable_soft_partitioning ? cpu_cpdom_of(cpu) : cpuc->cpdom_id;
 	bool core_cleared = false, claimed;
 	u32 sib;
 
@@ -374,14 +381,12 @@ static bool soft_cache_hot(task_ctx *taskc)
 /* Is @cpu's whole core idle? Every idle CPU is a whole core without SMT. */
 static bool soft_core_idle(s32 cpu)
 {
-	struct cpu_ctx *cpuc = get_cpu_ctx_id(cpu);
 	struct bpf_cpumask *idle;
+	u32 dom = cpu_cpdom_of(cpu);
 
 	if (!is_smt_active)
 		return true;
-	if (!cpuc)
-		return false;
-	idle = MEMBER_VPTR(cpdom_idle_smtmask, [cpuc->cpdom_id]);
+	idle = MEMBER_VPTR(cpdom_idle_smtmask, [dom]);
 	return idle && bpf_cpumask_test_cpu(cpu, cast_mask(idle));
 }
 

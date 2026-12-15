@@ -448,6 +448,30 @@ static __always_inline void soft_stealee_mark(u32 dom, bool on)
 		__sync_fetch_and_and(word, ~bit);
 }
 
+/*
+ * Static topology filled at init: soft-partitioning paths look up another
+ * CPU's domain and LLC here rather than in its cpu_ctx, whose first
+ * cacheline that CPU rewrites at every context switch.
+ */
+extern u8 cpu_cpdom_ids[LAVD_CPU_ID_MAX];
+extern u8 cpu_llc_ids[LAVD_CPU_ID_MAX];
+
+_Static_assert(!(LAVD_CPU_ID_MAX & (LAVD_CPU_ID_MAX - 1)), "masked lookups");
+
+/*
+ * Entries of absent CPUs hold LAVD_CPDOM_MAX_NR, so a masked lookup of an
+ * invalid CPU such as -1 finds no domain, without a branch for the verifier.
+ */
+static __always_inline u32 cpu_cpdom_of(s32 cpu)
+{
+	return cpu_cpdom_ids[(u32)cpu & (LAVD_CPU_ID_MAX - 1)];
+}
+
+static __always_inline u32 cpu_llc_of(s32 cpu)
+{
+	return cpu_llc_ids[(u32)cpu & (LAVD_CPU_ID_MAX - 1)];
+}
+
 /* Set @cpdomc's stealee flag, and its summary bit with soft partitioning. */
 static __always_inline void cpdom_set_stealee(struct cpdom_ctx *cpdomc, bool on)
 {

@@ -534,9 +534,15 @@ static void update_stat_for_running(struct task_struct *p,
 	if (is_perf_cri(taskc))
 		cpuc->nr_perf_cri++;
 
-	prev_cpuc = get_cpu_ctx_id(taskc->prev_cpu_id);
-	if (prev_cpuc && prev_cpuc->cpdom_id != cpuc->cpdom_id)
-		cpuc->nr_x_migration++;
+	if (enable_soft_partitioning) {
+		if (taskc->prev_cpu_id >= 0 &&
+		    cpu_cpdom_of(taskc->prev_cpu_id) != cpuc->cpdom_id)
+			cpuc->nr_x_migration++;
+	} else {
+		prev_cpuc = get_cpu_ctx_id(taskc->prev_cpu_id);
+		if (prev_cpuc && prev_cpuc->cpdom_id != cpuc->cpdom_id)
+			cpuc->nr_x_migration++;
+	}
 }
 
 static void account_task_runtime(struct task_struct *p,
@@ -2877,6 +2883,12 @@ static s32 init_per_cpu_ctx(u64 now)
 	default_big_core_scale = (big_capacity << LAVD_SHIFT) / sum_capacity;
 	total_max_capacity = sum_capacity;
 
+	/* Absent CPUs have no domain in the static topology maps. */
+	bpf_for(i, 0, LAVD_CPU_ID_MAX) {
+		cpu_cpdom_ids[i] = LAVD_CPDOM_MAX_NR;
+		cpu_llc_ids[i] = LAVD_CPDOM_MAX_NR;
+	}
+
 	/*
 	 * Initialize compute domain id.
 	 */
@@ -2916,6 +2928,10 @@ static s32 init_per_cpu_ctx(u64 now)
 				}
 				cpuc->llc_id = cpdomc->llc_id;
 				cpuc->cpdom_id = cpdomc->id;
+				if (cpu < LAVD_CPU_ID_MAX) {
+					cpu_llc_ids[cpu] = cpdomc->llc_id;
+					cpu_cpdom_ids[cpu] = cpdomc->id;
+				}
 				cpuc->cpdom_alt_id = cpdomc->alt_id;
 
 				if (bpf_cpumask_test_cpu(cpu, online_cpumask)) {

@@ -44,6 +44,8 @@ int			nr_cpdoms;
 
 /* contexts for compute domains */
 struct cpdom_ctx	cpdom_ctxs[LAVD_CPDOM_MAX_NR];
+u8			cpu_cpdom_ids[LAVD_CPU_ID_MAX] __attribute__((aligned(CACHELINE_SIZE)));
+u8			cpu_llc_ids[LAVD_CPU_ID_MAX] __attribute__((aligned(CACHELINE_SIZE)));
 
 /* online CPU mask for each compute domain */
 private(LAVD) struct bpf_cpumask cpdom_cpumask[LAVD_CPDOM_MAX_NR];

@@ -595,19 +595,18 @@ static u32 task_llcs(task_ctx *taskc, u64 home_lo, u64 home_hi, u64 *lo, u64 *hi
 
 __hidden bool soft_affinity_cpu_home(task_ctx __arg_arena *taskc, s32 cpu)
 {
-	struct cpu_ctx *cpuc = get_cpu_ctx_id(cpu);
+	u32 dom = cpu_cpdom_of(cpu), llc = cpu_llc_of(cpu);
 	struct cpdom_ctx *cpdc;
 	u64 lo, hi;
 
-	if (taskc->home_numa_id < 0 || !cpuc)
+	if (taskc->home_numa_id < 0)
 		return false;
-	cpdc = MEMBER_VPTR(cpdom_ctxs, [cpuc->cpdom_id]);
+	cpdc = MEMBER_VPTR(cpdom_ctxs, [dom]);
 	if (!cpdc || !cpdc->is_valid)
 		return false;
 	home_llcs(taskc, &lo, &hi);
 	task_llcs(taskc, lo, hi, &lo, &hi);
-	return cpuc->llc_id < 64 ? lo & (1ULL << cpuc->llc_id) :
-				   hi & (1ULL << (cpuc->llc_id - 64));
+	return soft_llc_contains(lo, hi, llc);
 }
 
 _Static_assert(LAVD_CPDOM_MAX_NR <= 128, "domain sets hold two words");
@@ -705,14 +704,14 @@ static __noinline bool doms_intersect(u64 lo, u64 hi, const struct cpumask *mask
 static __noinline s32 claim_warm_cpu(s32 prev_cpu, struct bpf_cpumask *mask,
 				     u64 scope, u64 lo, u64 hi)
 {
-	struct cpu_ctx *prevc = get_cpu_ctx_id(prev_cpu);
+	u32 dom = cpu_cpdom_of(prev_cpu);
 
-	if (!prevc || !doms_has(lo, hi, prevc->cpdom_id) ||
+	if (!doms_has(lo, hi, dom) ||
 	    !bpf_cpumask_test_cpu(prev_cpu, cast_mask(mask)))
 		return -ENOENT;
 	if ((scope & SCX_PICK_IDLE_CORE) && is_smt_active) {
 		struct bpf_cpumask *idle =
-			MEMBER_VPTR(cpdom_idle_smtmask, [prevc->cpdom_id]);
+			MEMBER_VPTR(cpdom_idle_smtmask, [dom]);
 
 		if (!idle || !bpf_cpumask_test_cpu(prev_cpu, cast_mask(idle)))
 			return -ENOENT;
@@ -1284,7 +1283,6 @@ __hidden s32 soft_affinity_pick(struct pick_ctx *ctx, s64 *home_cpu)
 {
 	struct bpf_cpumask *home, *eligible, *scratch, *steady;
 	struct cpu_ctx *cpuc = ctx->cpuc_cur;
-	struct cpu_ctx *prevc = get_cpu_ctx_id(ctx->prev_cpu);
 	struct soft_tier_inputs *in;
 	u64 lo, hi, preferred_lo, preferred_hi;
 	u32 primary, gen, prev_dom;
@@ -1306,7 +1304,7 @@ __hidden s32 soft_affinity_pick(struct pick_ctx *ctx, s64 *home_cpu)
 	in = gen ? MEMBER_VPTR(soft_tier_inputs, [gen & 1]) : NULL;
 	if (!in)
 		return -ENOENT;
-	prev_dom = prevc ? prevc->cpdom_id : LAVD_CPDOM_MAX_NR;
+	prev_dom = cpu_cpdom_of(ctx->prev_cpu);
 	home_llcs(ctx->taskc, &lo, &hi);
 	primary = task_llcs(ctx->taskc, lo, hi, &preferred_lo, &preferred_hi);
 	big = is_perf_cri(ctx->taskc);
