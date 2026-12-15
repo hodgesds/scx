@@ -294,6 +294,13 @@ struct Opts {
     #[clap(long, action = clap::ArgAction::SetTrue)]
     soft_affinity_l3_primary: bool,
 
+    /// Let the kernel queue remote wakeups on the target CPU
+    /// (SCX_OPS_ALLOW_QUEUED_WAKEUP), as scx_layered does, instead of locking
+    /// the target's run queue from the waker and sending a reschedule IPI.
+    /// Wakers of queued wakeups are not credited.
+    #[clap(long, action = clap::ArgAction::SetTrue)]
+    queued_wakeup: bool,
+
     /// Enable CPU bandwidth control using cpu.max in cgroup v2.
     /// This is a highly experimental feature.
     #[clap(long = "enable-cpu-bw", action = clap::ArgAction::SetTrue)]
@@ -912,6 +919,13 @@ impl<'a> Scheduler<'a> {
 
         if opts.partial {
             skel.struct_ops.lavd_ops_mut().flags |= *compat::SCX_OPS_SWITCH_PARTIAL;
+        }
+
+        if opts.queued_wakeup {
+            match *compat::SCX_OPS_ALLOW_QUEUED_WAKEUP {
+                0 => warn!("Kernel does not support queued wakeups"),
+                v => skel.struct_ops.lavd_ops_mut().flags |= v,
+            }
         }
 
         skel.struct_ops.lavd_ops_mut().exit_dump_len = opts.exit_dump_len;
