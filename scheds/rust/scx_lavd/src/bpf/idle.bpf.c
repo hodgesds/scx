@@ -364,6 +364,13 @@ static bool soft_warm_cpu_ok(struct pick_ctx *ctx, s32 cpu)
 	       soft_affinity_cpu_steady(cpu);
 }
 
+/* Did @taskc sleep briefly enough to still be cache hot on prev_cpu? */
+static bool soft_cache_hot(task_ctx *taskc)
+{
+	return time_delta(scx_bpf_now(), taskc->last_quiescent_clk) <
+	       LAVD_SOFT_CACHE_HOT_NS;
+}
+
 /* Is @cpu's whole core idle? Every idle CPU is a whole core without SMT. */
 static bool soft_core_idle(s32 cpu)
 {
@@ -1142,13 +1149,15 @@ s32 pick_idle_cpu(struct pick_ctx *ctx, bool extend_ovrflw, bool *is_idle)
 	}
 
 	/*
-	 * Take prev_cpu while its whole core is idle and in the home: its L1,
-	 * L2 and TLB are warm and no sibling competes for them. Otherwise the
+	 * Take prev_cpu in the home while its whole core is idle, or while the
+	 * task is cache hot there: its L1, L2 and TLB are warm, and moving it
+	 * to an idle core would cost more than sharing this one. Otherwise the
 	 * home search looks for an idle core first.
 	 */
 	if (prefer_home && ctx->prev_cpu >= 0 &&
 	    soft_affinity_cpu_home(ctx->taskc, ctx->prev_cpu) &&
-	    soft_warm_cpu_ok(ctx, ctx->prev_cpu) && soft_core_idle(ctx->prev_cpu) &&
+	    soft_warm_cpu_ok(ctx, ctx->prev_cpu) &&
+	    (soft_core_idle(ctx->prev_cpu) || soft_cache_hot(ctx->taskc)) &&
 	    claim_idle_cpu(ctx->prev_cpu)) {
 		ctx->taskc->soft_pick_reason = LAVD_SOFT_WARM;
 		cpu = ctx->prev_cpu;

@@ -146,6 +146,11 @@ enum consts_internal {
 	 * or write its group's shared counters at every tick.
 	 */
 	LAVD_SOFT_LEARN_NS		= (4ULL * NSEC_PER_MSEC),
+	/*
+	 * A task that slept less than this is cache hot on prev_cpu, like the
+	 * kernel's task_hot() with the default sysctl_sched_migration_cost.
+	 */
+	LAVD_SOFT_CACHE_HOT_NS		= (500ULL * NSEC_PER_USEC),
 	LAVD_SOFT_ACC_FLUSH_NS		= (8ULL * NSEC_PER_MSEC),
 
 	LAVD_FUTEX_OP_INVALID		= -1,
