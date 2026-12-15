@@ -287,12 +287,12 @@ struct Opts {
     #[clap(long, default_value = "60", value_parser = clap::value_parser!(u8).range(1..=100))]
     soft_affinity_util_pct: u8,
 
-    /// Search the whole physical L3 of a task's primary LLC first, rather than
-    /// the primary LLC alone, so that the task finds an idle CPU in its L3
-    /// before trying the home's other L3s. Matters with --virt-llc, which
-    /// splits each L3 into several LLCs.
+    /// Search only a task's primary LLC first in its soft-partitioning home,
+    /// rather than the primary LLC's whole physical L3. By default the task
+    /// finds an idle CPU in its L3 before trying the home's other L3s. This
+    /// matters only with --virt-llc, which splits each L3 into several LLCs.
     #[clap(long, action = clap::ArgAction::SetTrue)]
-    soft_affinity_l3_primary: bool,
+    no_soft_affinity_l3_primary: bool,
 
     /// Let the kernel queue remote wakeups on the target CPU
     /// (SCX_OPS_ALLOW_QUEUED_WAKEUP), as scx_layered does, instead of locking
@@ -867,7 +867,7 @@ impl<'a> Scheduler<'a> {
         let mut l3s = BTreeMap::new();
         for cpu in &order.cpuids {
             let next = l3s.len();
-            let l3 = if opts.soft_affinity_l3_primary {
+            let l3 = if !opts.no_soft_affinity_l3_primary {
                 *l3s.entry((cpu.numa_adx, cpu.llc_kernel_id)).or_insert(next)
             } else {
                 cpu.llc_adx
