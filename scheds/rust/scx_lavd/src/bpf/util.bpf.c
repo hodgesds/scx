@@ -184,15 +184,24 @@ bool test_task_flag_mask(task_ctx __arg_arena *taskc, u64 flag)
 	return (taskc->flags & flag);
 }
 
+/*
+ * With soft partitioning, write the flags only when they change: waking and
+ * running CPUs share the cacheline, and a write that changes nothing still
+ * takes it from every other CPU.
+ */
 __hidden
 void set_task_flag(task_ctx __arg_arena *taskc, u64 flag)
 {
+	if (enable_soft_partitioning && (taskc->flags & flag) == flag)
+		return;
 	taskc->flags |= flag;
 }
 
 __hidden
 void reset_task_flag(task_ctx __arg_arena *taskc, u64 flag)
 {
+	if (enable_soft_partitioning && !(taskc->flags & flag))
+		return;
 	taskc->flags &= ~flag;
 }
 
